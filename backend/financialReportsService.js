@@ -279,17 +279,96 @@ async function getTwelveDataStats(symbol) {
   }
 }
 
+
+function _ftsDateStr(d) {
+  if (!d) return '';
+  const dt = (d instanceof Date) ? d : new Date(d);
+  return isNaN(dt.getTime()) ? '' : dt.toISOString().slice(0, 10);
+}
+function _ftsNum(v) {
+  if (v && typeof v === 'object' && 'raw' in v) return Number(v.raw) || 0;
+  return Number(v) || 0;
+}
+// Enrich income-statement rows with full annual line items from Yahoo
+// fundamentalsTimeSeries (EDGAR/quoteSummary annual rows only carry revenue &
+// net income), populate EPS/share counts from key statistics, and de-duplicate
+// the trailing-twelve-month row against the same fiscal year's annual row.
+async function enrichIncomeStatement(symbol, rows, limit = 4) {
+  if (!Array.isArray(rows) || rows.length === 0) return rows;
+  try {
+    const yf = await createYf();
+    const p1 = new Date(Date.now() - (limit + 3) * 365 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+    const p2 = new Date(Date.now() + 90 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+    const [ftsRes, ksRes] = await Promise.allSettled([
+      Promise.race([
+        yf.fundamentalsTimeSeries(symbol, { period1: p1, period2: p2, type: 'annual', module: 'financials' }),
+        new Promise((_, rej) => setTimeout(() => rej(new Error('annual fts timeout')), 15000)),
+      ]),
+      yf.quoteSummary(symbol, { modules: ['defaultKeyStatistics'] }),
+    ]);
+    const annual = (ftsRes.status === 'fulfilled' && Array.isArray(ftsRes.value)) ? ftsRes.value : [];
+    const ksRaw = ksRes.status === 'fulfilled' ? (ksRes.value?.defaultKeyStatistics || {}) : {};
+    const sharesOut = _ftsNum(ksRaw.sharesOutstanding) || _ftsNum(ksRaw.impliedSharesOutstanding) || 0;
+    const trailingEps = _ftsNum(ksRaw.trailingEps) || 0;
+
+    const byYear = {};
+    for (const a of annual) {
+      const d = _ftsDateStr(a.date);
+      if (d) byYear[d.slice(0, 4)] = a;
+    }
+    const pick = (cur, v) => (cur && cur !== 0) ? cur : (_ftsNum(v) || 0);
+
+    for (const it of rows) {
+      const yr = String(it.date || '').slice(0, 4);
+      const a = byYear[yr];
+      if (a) {
+        it.costOfRevenue = pick(it.costOfRevenue, a.costOfRevenue ?? a.reconciledCostOfRevenue);
+        it.grossProfit = pick(it.grossProfit, a.grossProfit);
+        it.operatingIncome = pick(it.operatingIncome, a.operatingIncome);
+        it.ebitda = pick(it.ebitda, a.EBITDA ?? a.normalizedEBITDA);
+        it.operatingExpenses = pick(it.operatingExpenses, a.operatingExpense);
+        it.incomeTaxExpense = pick(it.incomeTaxExpense, a.taxProvision);
+        it.interestExpense = pick(it.interestExpense, a.interestExpense);
+        const rev = _ftsNum(it.revenue) || _ftsNum(a.totalRevenue) || 0;
+        it.grossProfitRatio = rev ? it.grossProfit / rev : 0;
+        it.operatingIncomeRatio = rev ? it.operatingIncome / rev : 0;
+      }
+      if (!it.basicAverageShares && sharesOut) it.basicAverageShares = sharesOut;
+      if (!it.dilutedAverageShares && sharesOut) it.dilutedAverageShares = sharesOut;
+      const denom = it.dilutedAverageShares || it.basicAverageShares || sharesOut;
+      if (!it.eps) {
+        if (denom && it.netIncome) it.eps = it.netIncome / denom;
+        else if (it.period === 'ttm' && trailingEps) it.eps = trailingEps;
+      }
+      if (!it.epsdiluted) it.epsdiluted = it.eps || (it.period === 'ttm' ? trailingEps : 0);
+    }
+
+    // De-duplicate: drop FY rows whose fiscal year equals the TTM row's year.
+    const ttm = rows.find(r => r.period === 'ttm');
+    if (ttm) {
+      const y = String(ttm.date || '').slice(0, 4);
+      return rows.filter(r => r === ttm || !(r.period !== 'ttm' && String(r.date || '').slice(0, 4) === y));
+    }
+    return rows;
+  } catch (e) {
+    return rows; // best-effort: never break the response
+  }
+}
+
 async function getIncomeStatement(symbol, period = 'annual', limit = 4) {
-  const cacheKey = `${symbol}_income_${period}_${limit}`;
+  const cacheKey = `${symbol}_income_v2_${period}_${limit}`;
   const cached = cacheGet(cacheKey);
   if (cached) return cached;
 
   if (symbol.startsWith('NSE:') || await isNseStock(symbol)) return cacheSet(cacheKey, []);
 
-  // 1. Yahoo scraper
+  // 1. Yahoo scraper (enriched with full annual line items + EPS/shares)
   try {
     const result = await yahooFinanceScraper.getIncomeStatement(symbol, period, limit);
-    if (result && result.length > 0) return cacheSet(cacheKey, result);
+    if (result && result.length > 0) {
+      const enriched = await enrichIncomeStatement(symbol, result, limit);
+      return cacheSet(cacheKey, enriched);
+    }
   } catch {}
 
   // 2. Alpha Vantage fallback
