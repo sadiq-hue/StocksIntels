@@ -30,6 +30,11 @@ const playgroundEndpoints: PlaygroundEndpoint[] = [
   { id: "position", label: "GET /api/recommended-positions/:symbol", method: "GET", path: "/api/recommended-positions/:symbol", requiresAuth: true, params: ["symbol"], exampleParams: { symbol: "AAPL" } },
   { id: "portfolio", label: "GET /api/portfolio", method: "GET", path: "/api/portfolio", requiresAuth: true, params: [], exampleParams: {} },
   { id: "watchlist", label: "GET /api/watchlist", method: "GET", path: "/api/watchlist", requiresAuth: true, params: [], exampleParams: {} },
+  { id: "funds", label: "GET /api/managed-funds", method: "GET", path: "/api/managed-funds", requiresAuth: true, params: ["search", "category", "country", "limit"], exampleParams: { limit: "10" } },
+  { id: "news", label: "GET /api/news", method: "GET", path: "/api/news", requiresAuth: false, params: ["limit"], exampleParams: { limit: "5" } },
+  { id: "ipos", label: "GET /api/ipo/recent", method: "GET", path: "/api/ipo/recent", requiresAuth: false, params: ["limit"], exampleParams: { limit: "6" } },
+  { id: "bonds", label: "GET /api/bonds", method: "GET", path: "/api/bonds", requiresAuth: false, params: ["market"], exampleParams: {} },
+  { id: "etfs", label: "GET /api/etfs", method: "GET", path: "/api/etfs", requiresAuth: false, params: ["market"], exampleParams: {} },
 ];
 
 const mockResponses: Record<string, any> = {

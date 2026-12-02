@@ -6,7 +6,9 @@
 module.exports = function mountDevPortalCompat(app) {
   const { getStockQuote } = require('./marketService');
   const { getIncomeStatement, getBalanceSheet, getCashFlowStatement, getKeyMetrics } = require('./financialReportsService');
-  const { optionalTokenOrApiKey } = require('./auth');
+  const { optionalTokenOrApiKey, authenticateTokenOrApiKey } = require('./auth');
+  const specialFunds = require('./specialFundsService');
+  const cmaFundReports = require('./cmaFundReports');
   const pool = require('./db').pool;
   const http = require('http');
 
@@ -125,6 +127,40 @@ module.exports = function mountDevPortalCompat(app) {
     const recs = await fetchRecs(uid);
     const one = (recs || []).find(r => String(r.symbol || r.ticker || '').toUpperCase() === sym) || null;
     res.json({ position: one, symbol: sym, source: 'ai-recommendations', updatedAt: new Date().toISOString() });
+  });
+
+  // Managed funds (delegates to the special-funds service; API key or JWT)
+  app.get('/api/managed-funds', authenticateTokenOrApiKey, async (req, res) => {
+    try {
+      const funds = await specialFunds.listFunds({
+        search: req.query.search,
+        category: req.query.category,
+        manager: req.query.manager,
+        currency: req.query.currency,
+        riskLevel: req.query.riskLevel || req.query.risk,
+        sharia: req.query.sharia,
+        country: req.query.country,
+        minInvestmentMax: req.query.minInvestmentMax,
+        sort: req.query.sort,
+        limit: req.query.limit,
+      });
+      let shaped = funds;
+      try { shaped = await cmaFundReports.attachSchemeContext(funds); } catch { /* optional context */ }
+      res.json({ success: true, count: shaped.length, funds: shaped });
+    } catch (e) {
+      res.status(500).json({ error: 'Failed to fetch managed funds' });
+    }
+  });
+  app.get('/api/managed-funds/:id', authenticateTokenOrApiKey, async (req, res) => {
+    try {
+      const fund = await specialFunds.getFund(req.params.id);
+      if (!fund) return res.status(404).json({ error: 'Fund not found' });
+      let schemeContext = null;
+      try { schemeContext = await cmaFundReports.getSchemeContextForFund(fund); } catch { /* optional */ }
+      res.json({ success: true, fund: { ...fund, schemeContext } });
+    } catch (e) {
+      res.status(500).json({ error: 'Failed to fetch fund' });
+    }
   });
 
   console.log('[DevPortalCompat] mounted developer-portal API aliases');
