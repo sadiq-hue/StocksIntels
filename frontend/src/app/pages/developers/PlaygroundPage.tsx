@@ -6,7 +6,7 @@ import { Card, CardContent, CardHeader, CardTitle } from "../../components/ui/ca
 import { Input } from "../../components/ui/input";
 import { Label } from "../../components/ui/label";
 import { Switch } from "../../components/ui/switch";
-import { useState, useRef, useEffect } from "react";
+import { useState, useRef } from "react";
 
 interface PlaygroundEndpoint {
   id: string;
@@ -144,7 +144,7 @@ export function PlaygroundPage() {
   const [activeEndpoint, setActiveEndpoint] = useState(playgroundEndpoints[0].id);
   const [environment, setEnvironment] = useState<"production" | "sandbox">("sandbox");
   const [apiKey, setApiKey] = useState("");
-  const [params, setParams] = useState<Record<string, string | undefined>>({});
+  const [params, setParams] = useState<Record<string, string | undefined>>(playgroundEndpoints[0].exampleParams || {});
   const [response, setResponse] = useState<any>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -155,26 +155,17 @@ export function PlaygroundPage() {
 
   const currentEndpoint = playgroundEndpoints.find(e => e.id === activeEndpoint)!;
 
-  useEffect(() => {
-    setParams(currentEndpoint.exampleParams || {});
-    if (currentEndpoint.exampleParams?.symbol) {
-      setQuickSymbol(currentEndpoint.exampleParams.symbol);
-    }
-    setResponse(null);
-    setError(null);
-  }, [activeEndpoint]);
-
   const getBaseUrl = () => environment === "production" 
     ? "https://api.stocksintels.com" 
     : "https://api-sandbox.stocksintels.com";
 
-  const buildUrl = () => {
-    let path = currentEndpoint.path;
-    Object.entries(params).forEach(([key, value]) => {
+  const buildUrl = (endpoint: PlaygroundEndpoint = currentEndpoint, values: Record<string, string | undefined> = params) => {
+    let path = endpoint.path;
+    Object.entries(values).forEach(([key, value]) => {
       if (value) path = path.replace(`:${key}`, value);
     });
     const url = new URL(path, getBaseUrl());
-    Object.entries(params).forEach(([key, value]) => {
+    Object.entries(values).forEach(([key, value]) => {
       if (!path.includes(`:${key}`) && value) {
         url.searchParams.append(key, value);
       }
@@ -182,21 +173,23 @@ export function PlaygroundPage() {
     return url.toString();
   };
 
-  const handleRequest = async () => {
+  const sendRequest = async (endpoint: PlaygroundEndpoint, values: Record<string, string | undefined>) => {
     setLoading(true);
     setError(null);
 
     try {
-      const url = buildUrl();
+      const url = buildUrl(endpoint, values);
       const headers: Record<string, string> = {};
 
-      if (currentEndpoint.requiresAuth) {
+      if (endpoint.requiresAuth) {
         if (environment === "production" && !apiKey) {
           setError("Production requests require an API key.");
           setLoading(false);
           return;
         }
-        headers["Authorization"] = `Bearer ${apiKey || "sk_sandbox_..."}`;
+        // Only send a real key. Public endpoints work anonymously; sending a
+        // placeholder "sk_sandbox_..." makes the API reject the request (401).
+        if (apiKey) headers["Authorization"] = `Bearer ${apiKey}`;
       }
 
       const res = await fetch(url, { headers });
@@ -214,7 +207,7 @@ export function PlaygroundPage() {
     } catch (err) {
       // Fallback to mock data when the sandbox is unreachable
       if (environment === "sandbox") {
-        const mockData = mockResponses[activeEndpoint];
+        const mockData = mockResponses[endpoint.id];
         if (mockData) {
           setResponse({ ...mockData, _note: "Sandbox unreachable — showing mock fallback data" });
         } else {
@@ -228,12 +221,36 @@ export function PlaygroundPage() {
     }
   };
 
-  const handleQuickTry = (symbol: string) => {
-    setQuickSymbol(symbol);
-    setActiveEndpoint("quote");
-    setParams({ symbol });
+  const handleRequest = () => sendRequest(currentEndpoint, params);
+
+  // Selecting an endpoint from the sidebar loads its documented example values.
+  const handleSelectEndpoint = (endpoint: PlaygroundEndpoint) => {
+    setActiveEndpoint(endpoint.id);
+    setParams(endpoint.exampleParams || {});
+    if (endpoint.exampleParams?.symbol) {
+      setQuickSymbol(endpoint.exampleParams.symbol);
+    }
     setResponse(null);
     setError(null);
+  };
+
+  // "Try any stock": use the typed symbol, switch to the quote endpoint and
+  // send the request immediately (previously this only set state and was then
+  // overwritten by the endpoint-change effect, falling back to SCOM).
+  const handleQuickTry = (symbol: string) => {
+    const value = String(symbol || "").trim().toUpperCase();
+    if (!value) {
+      setError("Enter a symbol first (e.g. SCOM, EQTY, AAPL).");
+      return;
+    }
+    const endpoint = playgroundEndpoints.find(e => e.id === "quote") || currentEndpoint;
+    const values = { symbol: value };
+    setQuickSymbol(value);
+    setActiveEndpoint(endpoint.id);
+    setParams(values);
+    setResponse(null);
+    setError(null);
+    void sendRequest(endpoint, values);
   };
 
   const copyResponse = () => {
@@ -276,12 +293,10 @@ export function PlaygroundPage() {
                 />
                 <span>{environment === "sandbox" ? "Sandbox" : "Production"}</span>
               </Label>
-              {environment === "production" && (
-                <Button variant="ghost" size="sm" onClick={() => setShowKeyInput(true)}>
-                  <Key className="size-4 mr-1" />
-                  Enter API Key
-                </Button>
-              )}
+              <Button variant="ghost" size="sm" onClick={() => setShowKeyInput(true)}>
+                <Key className="size-4 mr-1" />
+                {apiKey ? "Update API Key" : "Enter API Key"}
+              </Button>
             </div>
           </div>
         </section>
@@ -304,6 +319,9 @@ export function PlaygroundPage() {
                     placeholder="SCOM"
                     value={quickSymbol}
                     onChange={(e) => setQuickSymbol(e.target.value.toUpperCase())}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") handleQuickTry(quickSymbol || "SCOM");
+                    }}
                     className="w-full sm:w-48"
                   />
                   <Button
@@ -362,7 +380,7 @@ export function PlaygroundPage() {
                       {playgroundEndpoints.map((ep) => (
                         <button
                           key={ep.id}
-                          onClick={() => setActiveEndpoint(ep.id)}
+                          onClick={() => handleSelectEndpoint(ep)}
                           className={`w-full flex items-start gap-2 px-3 py-2 text-sm text-left rounded-lg transition-colors ${
                             activeEndpoint === ep.id
                               ? "bg-[#0D7490] text-white"
@@ -461,10 +479,17 @@ export function PlaygroundPage() {
                             </Button>
                           </p>
                         </div>
-                      ) : (
+                      ) : apiKey ? (
                         <code className="block bg-[#F1F5F9] px-3 py-2 rounded font-mono text-sm text-[#102B50] break-all">
-                          Authorization: Bearer {environment === "production" ? (apiKey || "sk_live_...") : "sk_sandbox_..."}
+                          Authorization: Bearer {apiKey}
                         </code>
+                      ) : (
+                        <p className="text-sm text-[#52647A] bg-[#F1F5F9] px-3 py-2 rounded">
+                          No API key set — public endpoints work anonymously.{" "}
+                          <Button variant="ghost" size="sm" onClick={() => setShowKeyInput(true)} className="p-0 h-auto">
+                            Enter Key
+                          </Button>
+                        </p>
                       )}
                     </div>
                   )}
@@ -481,7 +506,7 @@ export function PlaygroundPage() {
                             </Label>
                             <Input
                                id={key}
-                               value={params[key] || defaultValue}
+                               value={params[key] ?? defaultValue}
                                onChange={(e) => {
                                  const val = e.target.value;
                                  setParams(prev => ({ ...prev, [key]: val }));
@@ -499,7 +524,7 @@ export function PlaygroundPage() {
                   <div className="pt-4 border-t border-[#DCE5F0]">
                     <Label className="text-sm text-[#52647A] mb-2 block">Generated cURL</Label>
                     <code className="block bg-[#0B203D] px-3 py-2 rounded font-mono text-sm text-slate-200 break-all">
-                      {`curl ${currentEndpoint.requiresAuth ? `-H "Authorization: Bearer ${environment === "production" ? (apiKey || "YOUR_API_KEY") : "sk_sandbox_..."}"` : ""} "${buildUrl()}"`}
+                      {`curl ${currentEndpoint.requiresAuth ? `-H "Authorization: Bearer ${apiKey || "YOUR_API_KEY"}"` : ""} "${buildUrl()}"`}
                     </code>
                   </div>
                 </CardContent>
@@ -553,16 +578,19 @@ export function PlaygroundPage() {
           <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
             <Card className="w-full max-w-md">
               <CardHeader>
-                <CardTitle className="text-[#102B50]">Enter Production API Key</CardTitle>
+                <CardTitle className="text-[#102B50]">
+                  Enter {environment === "production" ? "Production" : "Sandbox"} API Key
+                </CardTitle>
               </CardHeader>
               <CardContent className="space-y-4">
                 <p className="text-sm text-[#52647A]">
-                  Your production API key (sk_live_...) is required for production environment requests.
+                  Your {environment === "production" ? "production API key (sk_live_...)" : "sandbox API key (sk_sandbox_...)"} is
+                  sent only with endpoints that need authentication. Public endpoints work without a key.
                   Keys are never stored — they only persist for this session.
                 </p>
                 <Input
                   type="password"
-                  placeholder="sk_live_..."
+                  placeholder={environment === "production" ? "sk_live_..." : "sk_sandbox_..."}
                   value={apiKey}
                   onChange={(e) => setApiKey(e.target.value)}
                   autoFocus
