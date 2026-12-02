@@ -355,12 +355,60 @@ async function enrichIncomeStatement(symbol, rows, limit = 4) {
   }
 }
 
+
+// Map a locally-stored NSE income item (buildLocalNseReport/buildIncItem shape) to the
+// public income-statement row shape used by the developer API.
+function formatNseIncomeRow(r) {
+  if (!r) return null;
+  const date = (r.date instanceof Date) ? r.date.toISOString().slice(0, 10) : String(r.date || '').slice(0, 10);
+  const rev = Number(r.revenue || r.totalRevenue) || 0;
+  const cogs = Number(r.costOfRevenue) || 0;
+  const gross = (r.grossProfit != null) ? Number(r.grossProfit) : (rev - cogs);
+  const opInc = Number(r.operatingIncome) || 0;
+  const net = Number(r.netIncome) || 0;
+  const eps = Number(r.eps) || 0;
+  // NSE uploads store EPS but not share counts; derive shares = netIncome / EPS.
+  const shares = (eps > 0 && net > 0) ? Math.round(net / eps) : 0;
+  const pt = String(r.periodType || '').toLowerCase();
+  const period = pt.includes('quarter') ? 'q' : pt.includes('half') ? 'h' : pt.includes('ttm') ? 'ttm' : 'fy';
+  return {
+    date,
+    period,
+    revenue: rev,
+    costOfRevenue: cogs,
+    grossProfit: gross || 0,
+    grossProfitRatio: rev ? gross / rev : 0,
+    operatingExpenses: Number(r.operatingExpenses) || 0,
+    operatingIncome: opInc,
+    operatingIncomeRatio: rev ? opInc / rev : 0,
+    netIncome: net,
+    netIncomeRatio: rev ? net / rev : 0,
+    ebitda: Number(r.ebitda) || 0,
+    incomeTaxExpense: Number(r.incomeTaxExpense) || 0,
+    interestExpense: Number(r.interestExpense) || 0,
+    eps,
+    epsdiluted: eps,
+    basicAverageShares: shares,
+    dilutedAverageShares: shares,
+  };
+}
+
 async function getIncomeStatement(symbol, period = 'annual', limit = 4) {
-  const cacheKey = `${symbol}_income_v2_${period}_${limit}`;
+  const cacheKey = `${symbol}_income_v3_${period}_${limit}`;
   const cached = cacheGet(cacheKey);
   if (cached) return cached;
 
-  if (symbol.startsWith('NSE:') || await isNseStock(symbol)) return cacheSet(cacheKey, []);
+  if (symbol.startsWith('NSE:') || await isNseStock(symbol)) {
+    // NSE financials are uploaded locally (financial_statements.parsed_data).
+    try {
+      const rep = await buildLocalNseReport(symbol);
+      const hist = (rep && rep.data && Array.isArray(rep.data.incomeStatementHistory)) ? rep.data.incomeStatementHistory : [];
+      if (hist.length > 0) {
+        return cacheSet(cacheKey, hist.slice(0, limit).map(formatNseIncomeRow).filter(Boolean));
+      }
+    } catch (e) { /* fall through to empty */ }
+    return cacheSet(cacheKey, []);
+  }
 
   // 1. Yahoo scraper (enriched with full annual line items + EPS/shares)
   try {
