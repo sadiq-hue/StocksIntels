@@ -12,13 +12,25 @@ module.exports = function mountDevPortalCompat(app) {
   const pool = require('./db').pool;
   const http = require('http');
 
+  // Resolve bare NSE tickers (e.g. SCOM, EQTY) to their canonical "NSE:SCOM"
+  // form so documented endpoints work without a market hint from the caller.
+  const { NSE_SYMBOLS } = require('./stockData');
+  const NSE_SET = new Set((NSE_SYMBOLS || []).map(s => String(s).toUpperCase()));
+  const resolveSymbol = (raw) => {
+    const u = String(raw || '').toUpperCase().trim();
+    if (!u || u.includes(':')) return u; // already exchange-qualified (NSE:, NGX:, JSE:)
+    if (u.endsWith('.NSE') || u.endsWith('.KE') || u.endsWith('.NR') || u.endsWith('.NG') || u.endsWith('.ZA')) return u;
+    return NSE_SET.has(u) ? ('NSE:' + u) : u;
+  };
+
   const PORT = process.env.PORT || 3001;
 
   // GET /api/market/quote/:symbol  (docs + playground default)
   app.get('/api/market/quote/:symbol', optionalTokenOrApiKey, async (req, res) => {
     try {
-      const symbol = String(req.params.symbol).toUpperCase();
-      const quote = await getStockQuote(symbol, { refresh: true, preferredExchange: req.query.market });
+      const symbol = resolveSymbol(req.params.symbol);
+      const preferredExchange = req.query.market || (symbol.startsWith('NSE:') ? 'NSE' : undefined);
+      const quote = await getStockQuote(symbol, { refresh: true, preferredExchange });
       if (!quote) return res.status(404).json({ error: 'Symbol not found' });
       res.json(quote);
     } catch (e) {
@@ -31,7 +43,7 @@ module.exports = function mountDevPortalCompat(app) {
     try {
       const symbols = req.query.symbols ? String(req.query.symbols).split(',').map(s => s.trim()).filter(Boolean) : [];
       if (symbols.length === 0) return res.json([]);
-      const quotes = await Promise.all(symbols.map(s => getStockQuote(s.toUpperCase()).catch(() => null)));
+      const quotes = await Promise.all(symbols.map(s => getStockQuote(resolveSymbol(s)).catch(() => null)));
       res.json(quotes.filter(Boolean));
     } catch (e) {
       res.status(500).json({ error: 'Failed to fetch quotes' });
@@ -43,7 +55,7 @@ module.exports = function mountDevPortalCompat(app) {
     try {
       const { symbol } = req.params;
       const { range, interval } = req.query;
-      const upper = String(symbol).toUpperCase();
+      const upper = resolveSymbol(symbol);
       const isNse = upper.startsWith('NSE:') || upper.endsWith('.NSE') || upper.endsWith('.KE');
       const isNgx = upper.startsWith('NGX:') || upper.endsWith('.NG');
       const isJse = upper.startsWith('JSE:') || upper.endsWith('.ZA');
