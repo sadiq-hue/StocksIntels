@@ -31,7 +31,7 @@ export function ApiPricingPage() {
 
   const generateFreeKey = async () => {
     if (!user) {
-      navigate("/login?redirect=/developers/pricing");
+      navigate("/developers/login?redirect=/developers/pricing");
       return;
     }
     setGeneratingFreeKey(true);
@@ -66,13 +66,14 @@ export function ApiPricingPage() {
     const plan = planById(planName);
     if (!plan) return;
 
-    // Free tier: generate a production key directly (login required)
+    // Not authenticated -> create/sign in first, then return here to choose a tier
+    if (!user) {
+      navigate("/developers/login?redirect=/developers/pricing");
+      return;
+    }
+    // Free tier: go to API key management, which issues a free production key
     if (plan.id === 'free' || plan.monthlyPrice === 0) {
-      if (!user) {
-        navigate("/developers");
-        return;
-      }
-      generateFreeKey();
+      navigate("/developers/api-keys");
       return;
     }
     if (plan.id === 'enterprise') {

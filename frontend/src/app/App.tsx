@@ -66,6 +66,7 @@ const PlaygroundPage = React.lazy(() => import("./pages/developers/PlaygroundPag
 const AuthGuidePage = React.lazy(() => import("./pages/developers/AuthGuidePage").then(m => ({ default: m.AuthGuidePage })));
 const ApiPricingPage = React.lazy(() => import("./pages/developers/ApiPricingPage").then(m => ({ default: m.ApiPricingPage })));
 const ApiKeysPage = React.lazy(() => import("./pages/developers/ApiKeysPage").then(m => ({ default: m.ApiKeysPage })));
+const DeveloperLoginPage = React.lazy(() => import("./pages/developers/DeveloperLoginPage").then(m => ({ default: m.DeveloperLoginPage })));
 const InsiderPage = React.lazy(() => import("./pages/InsiderPage").then(m => ({ default: m.InsiderPage })));
 // const DerivativesPage = React.lazy(() => import("./pages/DerivativesPage").then(m => ({ default: m.DerivativesPage }))); // Derivatives page disabled
 const SpecialFundsPage = React.lazy(() => import("./pages/SpecialFundsPage").then(m => ({ default: m.SpecialFundsPage })));
@@ -204,6 +205,11 @@ const router = createBrowserRouter([
   {
     path: "/developers/api-keys",
     element: <ApiKeysPage />,
+    errorElement: <NotFoundPage />,
+  },
+  {
+    path: "/developers/login",
+    element: <DeveloperLoginPage />,
     errorElement: <NotFoundPage />,
   },
   {

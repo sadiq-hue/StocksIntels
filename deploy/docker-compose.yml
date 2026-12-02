@@ -140,11 +140,83 @@ services:
       start_period: 40s
       retries: 3
 
+  backend-sandbox:
+    # Sandbox backend — isolated environment for api-sandbox.stocksintels.com.
+    # Uses .env.sandbox with sandbox-only credentials (no production secrets).
+    build:
+      context: ..
+      dockerfile: backend/Dockerfile
+    restart: unless-stopped
+    env_file:
+      - ../resend.env
+      - .env.sandbox
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      renderer:
+        condition: service_started
+    environment:
+      NODE_ENV: sandbox
+      PORT: 3001
+      LOG_REQUESTS: "1"
+      DATABASE_URL: postgres://${POSTGRES_USER:-stockintel}:${POSTGRES_PASSWORD:?set a strong password in .env.sandbox}@db:5432/${POSTGRES_DB:-stockintel}
+      REDIS_URL: redis://redis:6379
+      CORS_ORIGIN: ${CORS_ORIGIN:-https://admin.stocksintels.com}
+      JWT_SECRET: ${JWT_SECRET:?set JWT_SECRET in .env.sandbox}
+      ALPHA_VANTAGE_API_KEY: ${ALPHA_VANTAGE_API_KEY:-}
+      FMP_API_KEY: ${FMP_API_KEY:-}
+      FINNHUB_API_KEY: ${FINNHUB_API_KEY:-}
+      TURNSTILE_SECRET_KEY: ${TURNSTILE_SECRET_KEY:-}
+      TURNSTILE_ENFORCE: ${TURNSTILE_ENFORCE:-0}
+      VAPID_PUBLIC_KEY: ${VAPID_PUBLIC_KEY:-}
+      VAPID_PRIVATE_KEY: ${VAPID_PRIVATE_KEY:-}
+      PAYPAL_CLIENT_ID: ${PAYPAL_CLIENT_ID:-}
+      PAYPAL_CLIENT_SECRET: ${PAYPAL_CLIENT_SECRET:-}
+      PAYHERO_BASE_URL: ${PAYHERO_BASE_URL:-https://backend.payhero.co.ke/api/v2}
+      PAYHERO_AUTH_TOKEN: ${PAYHERO_AUTH_TOKEN:-}
+      PAYHERO_CHANNEL_ID: ${PAYHERO_CHANNEL_ID:-}
+      PAYHERO_CALLBACK_URL: ${PAYHERO_CALLBACK_URL:-}
+      BACHS_API_KEY: ${BACHS_API_KEY:-}
+      BACHS_API_URL: ${BACHS_API_URL:-https://sandbox-api.bachs.io}
+      BACHS_WEBHOOK_SECRET: ${BACHS_WEBHOOK_SECRET:-}
+      FRONTEND_URL: ${FRONTEND_URL:-https://stocksintels.com}
+      APP_URL: ${APP_URL:-https://api-sandbox.stocksintels.com}
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASS: ${SMTP_PASS:-}
+      MYSTOCKS_AFRICA_API_KEY: ${MYSTOCKS_AFRICA_API_KEY:-}
+      MYSTOCKS_AFRICA_BASE_URL: ${MYSTOCKS_AFRICA_BASE_URL:-}
+      FUND_SCRAPE_PROXY: ${FUND_SCRAPE_PROXY:-}
+      FUND_RATES_REFRESH_MS: ${FUND_RATES_REFRESH_MS:-1800000}
+      CMA_REPORT_REFRESH_MS: ${CMA_REPORT_REFRESH_MS:-604800000}
+      RENDERER_URL: ${RENDERER_URL:-http://renderer:3000}
+      FUND_RATES_RENDER_MS: ${FUND_RATES_RENDER_MS:-21600000}
+      NIGERIA_FUNDS_REFRESH_MS: ${NIGERIA_FUNDS_REFRESH_MS:-604800000}
+      SA_FUNDS_REFRESH_MS: ${SA_FUNDS_REFRESH_MS:-86400000}
+      MISTRAL_API_KEY: ${MISTRAL_API_KEY:-}
+      MISTRAL_MODEL: ${MISTRAL_MODEL:-mistral-large-latest}
+      LLM_TIMEOUT: ${LLM_TIMEOUT:-240000}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      MODAL_URL: ${MODAL_URL:-}
+    volumes:
+      - uploads:/app/backend/uploads
+    healthcheck:
+      test: ["CMD", "node", "-e", "require('http').get('http://localhost:3001/healthz',r=>process.exit(r.statusCode===200?0:1))"]
+      interval: 30s
+      timeout: 10s
+      start_period: 40s
+      retries: 3
+
   reverse_proxy:
     image: nginx:1.27-alpine
     restart: unless-stopped
     depends_on:
       - backend
+      - backend-sandbox
     ports:
       - "80:80"
       - "443:443"

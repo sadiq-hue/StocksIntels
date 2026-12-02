@@ -65,7 +65,7 @@ const path = require('path');
 const helmet = require('helmet');
 const { JSDOM } = require('jsdom');
 const createDOMPurify = require('dompurify');
-const { authenticateToken, requireAdmin, requireSuperAdmin, requireOwnership, authenticateApiKey, generateToken, generateRefreshToken, setRefreshCookie, clearRefreshCookie, revokeRefreshTokenByHash } = require('./auth');
+const { authenticateToken, requireAdmin, requireSuperAdmin, requireOwnership, authenticateApiKey, authenticateTokenOrApiKey, optionalTokenOrApiKey, generateToken, generateRefreshToken, setRefreshCookie, clearRefreshCookie, revokeRefreshTokenByHash } = require('./auth');
 const jwt = require('jsonwebtoken');
 const multer = require('multer');
 const crypto = require('crypto');
@@ -303,6 +303,30 @@ app.use((req, res, next) => {
     return res.sendFile(path.join(__dirname, 'admin.html'));
   }
   next();
+});
+
+// ── API subdomains: never serve the client SPA; return API metadata ──
+app.use((req, res, next) => {
+  const host = (req.headers.host || '').replace(/:\d+$/, '');
+  const fwdHost = (req.headers['x-forwarded-host'] || '').replace(/:\d+$/, '');
+  const apiHost = (h) => h === 'api.stocksintels.com' || h === 'api-sandbox.stocksintels.com';
+  const isApiHost = apiHost(host) || apiHost(fwdHost);
+  if (!isApiHost) return next();
+  if (req.method !== 'GET' && req.method !== 'HEAD') return next();
+  // Real API + infrastructure paths pass through to their handlers.
+  if (req.path.startsWith('/api/') || req.path.startsWith('/uploads/') || req.path.startsWith('/socket.io/') || req.path === '/healthz') return next();
+  if (req.path === '/') {
+    return res.json({
+      status: 'ok',
+      name: 'StocksIntels Public API',
+      environment: (host === 'api-sandbox.stocksintels.com' || fwdHost === 'api-sandbox.stocksintels.com') ? 'sandbox' : 'production',
+      docs: 'https://stocksintels.com/developers/docs',
+      health: '/healthz',
+      time: new Date().toISOString(),
+    });
+  }
+  // Never serve the client SPA on the API domain.
+  return res.status(404).json({ error: 'Not found', code: 'NOT_FOUND', docs: 'https://stocksintels.com/developers/docs' });
 });
 
 // ── Frontend Static Serving ───────────────────────────────────────
@@ -4749,12 +4773,23 @@ app.put('/api/users/:id/profile', authenticateToken, async (req, res) => {
 // --- Authentication & Subscription Enforcement Middleware ---
 // Apply to all app feature routes. Public/market data routes are defined before this.
 const authSubs = [authenticateToken, requireActiveSubscription];
+// Variant that also accepts API keys (public API / developer portal). For API-key
+// requests, the key owner is placed on req.user so requireActiveSubscription works.
+function authenticateAnyForSubs(req, res, next) {
+  const authHeader = req.headers.authorization || '';
+  const token = authHeader.split(' ')[1] || req.headers['x-auth-token'] || req.cookies?.access_token;
+  if (token && token.startsWith('sk_')) {
+    return authenticateApiKey(req, res, () => { req.user = { id: req.apiKeyUser.id, email: req.apiKeyUser.email }; next(); });
+  }
+  return authenticateToken(req, res, next);
+}
+const authSubsAnyKey = [authenticateAnyForSubs, requireActiveSubscription];
 const authOwnSubs = [authenticateToken, requireOwnership, requireActiveSubscription];
 app.use('/api/signals', ...authSubs);
 app.use('/api/signal', ...authSubs);
 app.use('/api/compare', ...authSubs);
-app.use('/api/watchlist', ...authSubs);
-app.use('/api/portfolio', ...authSubs);
+app.use('/api/watchlist', ...authSubsAnyKey);
+app.use('/api/portfolio', ...authSubsAnyKey);
 app.use('/api/trade', ...authSubs);
 app.use('/api/trades', ...authSubs);
 app.use('/api/broker-connections', ...authSubs);
@@ -4802,7 +4837,7 @@ app.get('/api/financials/debug/:symbol', async (req, res) => {
   }
 });
 
-app.use('/api/financials', ...authSubs);
+app.use('/api/financials', ...authSubsAnyKey);
 app.use('/api/user', ...authSubs);
 app.use('/api/users', ...authSubs);
 app.use('/api/people', ...authSubs);
@@ -5564,9 +5599,9 @@ function isDbError(err) {
 function getMemoryWatchlist(userId) { return _watchlistMemory[userId] || []; }
 function setMemoryWatchlist(userId, items) { _watchlistMemory[userId] = items; }
 
-app.get('/api/watchlist', authenticateApiKey, async (req, res) => {
+app.get('/api/watchlist', authenticateTokenOrApiKey, async (req, res) => {
   try {
-    const userId = req.query.userId;
+    const userId = req.query.userId || (req.user && req.user.id) || (req.apiKeyUser && req.apiKeyUser.id);
     if (!userId) return res.status(400).json({ error: 'userId required' });
     const result = await pool.query('SELECT * FROM watchlist_items WHERE user_id = $1 ORDER BY created_at DESC', [userId]);
     const memItems = getMemoryWatchlist(userId);
@@ -5577,7 +5612,7 @@ app.get('/api/watchlist', authenticateApiKey, async (req, res) => {
     setMemoryWatchlist(userId, merged);
     res.json(merged);
   } catch (error) {
-    const userId = req.query.userId;
+    const userId = req.query.userId || (req.user && req.user.id) || (req.apiKeyUser && req.apiKeyUser.id);
     console.warn('[Watchlist] DB query failed, using in-memory:', error.message);
     if (userId) {
       const items = getMemoryWatchlist(userId);
@@ -6697,7 +6732,7 @@ app.get('/api/financials/status', async (req, res) => {
 const _financialReportCache = new Map();
 const FINANCIAL_REPORT_CACHE_TTL = 6 * 60 * 60 * 1000;
 
-app.get('/api/financials/:symbol', authenticateApiKey, async (req, res) => {
+app.get('/api/financials/:symbol', authenticateTokenOrApiKey, async (req, res) => {
   try {
     const symbol = req.params.symbol.toUpperCase();
     const period = req.query.period || 'annual';
@@ -6719,7 +6754,7 @@ app.get('/api/financials/:symbol', authenticateApiKey, async (req, res) => {
   }
 });
 
-app.get('/api/financials/:symbol/income', authenticateApiKey, async (req, res) => {
+app.get('/api/financials/:symbol/income', authenticateTokenOrApiKey, async (req, res) => {
   try {
     const symbol = req.params.symbol.toUpperCase();
     const data = await getIncomeStatement(symbol);
@@ -8359,6 +8394,35 @@ app.delete('/api/users/:id/api-keys/:keyId', authenticateToken, async (req, res)
 });
 
 
+// Rotate an API key: revoke the old key and issue a new one of the same type.
+app.post('/api/users/:id/api-keys/:keyId/rotate', authenticateToken, async (req, res) => {
+  try {
+    const { id, keyId } = req.params;
+    if (parseInt(id) !== req.user.id) return res.status(403).json({ error: 'Unauthorized' });
+    const existing = await pool.query('SELECT key_type FROM api_keys WHERE id = $1 AND user_id = $2', [keyId, id]);
+    if (existing.rows.length === 0) return res.status(404).json({ error: 'API key not found' });
+    const type = existing.rows[0].key_type === 'sandbox' ? 'sandbox' : 'production';
+    const crypto = require('crypto');
+    const prefix = type === 'production' ? 'sk_live' : 'sk_sandbox';
+    const randomPart = crypto.randomBytes(24).toString('base64url');
+    const fullKey = `${prefix}_${randomPart}`;
+    const keyHash = crypto.createHash('sha256').update(fullKey).digest('hex');
+    const keyPrefix = fullKey.substring(0, 12);
+    const keySuffix = fullKey.substring(fullKey.length - 8);
+    const inserted = await pool.query(
+      `INSERT INTO api_keys (user_id, key_hash, key_prefix, key_suffix, key_type)
+       VALUES ($1, $2, $3, $4, $5) RETURNING id, key_prefix, key_suffix, key_type, created_at`,
+      [id, keyHash, keyPrefix, keySuffix, type]
+    );
+    await pool.query('DELETE FROM api_keys WHERE id = $1 AND user_id = $2', [keyId, id]);
+    const key = inserted.rows[0];
+    res.json({ success: true, rotated_from: keyId, key: { id: key.id, prefix: key.key_prefix, suffix: key.key_suffix, type: key.key_type, created_at: key.created_at, full_key: fullKey } });
+  } catch (error) {
+    console.error('Error rotating API key:', error.message);
+    res.status(500).json({ error: 'Failed to rotate API key' });
+  }
+});
+
 // --- People / Community Directory ---
 app.post('/api/people/:id/follow', async (req, res) => {
   try {
@@ -8425,7 +8489,7 @@ app.get('/api/people', async (req, res) => {
 
 // --- All stocks list & search ---
 // Returns quote for a single stock (used by StockAnalysisPage)
-app.get('/api/stock/:symbol', authenticateApiKey, async (req, res) => {
+app.get('/api/stock/:symbol', authenticateTokenOrApiKey, async (req, res) => {
   try {
     const { symbol } = req.params;
     const { market } = req.query;
@@ -8502,7 +8566,7 @@ app.get('/api/stock/:symbol/profile', async (req, res) => {
   }
 });
 
-app.get('/api/stock/:symbol/history', authenticateApiKey, async (req, res) => {
+app.get('/api/stock/:symbol/history', authenticateTokenOrApiKey, async (req, res) => {
   try {
     const { symbol } = req.params;
     const { range, interval } = req.query;    const upper = symbol.toUpperCase();
@@ -9751,7 +9815,7 @@ async function buildDailyMovers() {
   return { nse: snapshot.nse.movers, ngx: snapshot.ngx?.movers, jse: snapshot.jse?.movers, global: snapshot.global.movers, combined: snapshot.movers, premarket: snapshot.global.premarket || [], afterhours: snapshot.global.afterhours || [], active: snapshot.active, period: '1d', updatedAt: snapshot.updatedAt || new Date().toISOString() };
 }
 
-app.get('/api/market/movers', authenticateApiKey, async (req, res) => {
+app.get('/api/market/movers', authenticateTokenOrApiKey, async (req, res) => {
   const period = req.query.period || '1d';
   // Manual refresh: rebuild instead of serving the cached snapshot.
   if (period === '1d' && req.query.refresh === '1') {
@@ -10079,7 +10143,7 @@ app.get('/api/earnings/upcoming', async (req, res) => {
   }
 });
 
-app.get('/api/market/indices', authenticateApiKey, async (req, res) => {
+app.get('/api/market/indices', authenticateTokenOrApiKey, async (req, res) => {
   try {
     const all = await indicesService.getAllIndices();
     // Fixed order: the UI takes the first four Global cards.
@@ -12040,7 +12104,7 @@ app.post('/api/push/unsubscribe', authenticateToken, requireOwnership, async (re
   }
 });
 
-app.post('/api/market/quotes', marketDataLimiter, authenticateApiKey, async (req, res) => {
+app.post('/api/market/quotes', marketDataLimiter, optionalTokenOrApiKey, async (req, res) => {
   try {
     const { symbols } = req.body;
     if (!symbols || !Array.isArray(symbols) || symbols.length === 0) {
@@ -16449,6 +16513,9 @@ for (const { from, to } of redirectPaths) {
     res.redirect(302, to + search);
   });
 }
+
+// Developer-portal API compatibility (documented endpoint aliases) — before SPA/404
+try { require('./devportalCompat')(app); } catch (e) { console.error('[DevPortalCompat] mount failed:', e.message); }
 
 // ── SPA fallback: serve index.html for all non-API routes ────────
 // Only enabled when the backend is co-located with a built frontend.

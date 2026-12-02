@@ -87,7 +87,7 @@ export function SubscriptionPage() {
       (async () => {
         await refreshUser();
         await generateApiKeyAfterPayment();
-        navigate("/developers/docs");
+        navigate("/developers/api-keys");
       })();
       let attempts = 0;
       const poll = setInterval(() => {
@@ -198,7 +198,7 @@ export function SubscriptionPage() {
                 toast.success(`Successfully subscribed to ${selectedPlan.name}!`);
                 await refreshUser();
                 await generateApiKeyAfterPayment();
-                navigate("/developers/docs");
+                navigate("/developers/api-keys");
                 return;
               }
               if (currentStatus === "failed") {

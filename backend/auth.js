@@ -200,12 +200,33 @@ async function authenticateApiKey(req, res, next) {
   }
 }
 
+async function authenticateTokenOrApiKey(req, res, next) {
+  const authHeader = req.headers.authorization || '';
+  const token = authHeader.split(' ')[1] || req.headers['x-auth-token'] || req.cookies?.access_token;
+  // API keys (public API) start with sk_; everything else is treated as a user JWT.
+  if (token && token.startsWith('sk_')) {
+    return authenticateApiKey(req, res, next);
+  }
+  return authenticateToken(req, res, next);
+}
+
+async function optionalTokenOrApiKey(req, res, next) {
+  const authHeader = req.headers.authorization || '';
+  const token = authHeader.split(' ')[1] || req.headers['x-auth-token'] || req.cookies?.access_token;
+  // Public read: no credentials -> allow (IP rate limiting applied separately).
+  if (!token) return next();
+  if (token.startsWith('sk_')) return authenticateApiKey(req, res, next);
+  return authenticateToken(req, res, next);
+}
+
 module.exports = {
   authenticateToken,
   requireAdmin,
   requireSuperAdmin,
   requireOwnership,
   authenticateApiKey,
+  authenticateTokenOrApiKey,
+  optionalTokenOrApiKey,
   generateToken,
   generateRefreshToken,
   verifyRefreshToken,

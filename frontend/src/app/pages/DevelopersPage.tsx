@@ -342,6 +342,11 @@ export function DevelopersPage() {
               </p>
             <div className="mt-8 flex flex-wrap gap-4">
               {!user && (
+                <Button size="lg" onClick={() => navigate("/developers/login?redirect=/developers/pricing")}>
+                  Get API Key <ArrowRight className="ml-2 w-4 h-4" />
+                </Button>
+              )}
+              {false && (
                 <Card className="w-full max-w-md border-[#DCE5F0]">
                   <CardContent className="p-6 sm:p-8">
                     <div className="text-center mb-6">
@@ -1050,7 +1055,7 @@ export function DevelopersPage() {
           </p>
           <div className="mt-8 flex justify-center gap-4">
             <Button asChild size="lg">
-              <Link to="/login?redirect=/developers/api-keys">Get Started Free</Link>
+              <Link to="/developers/login?redirect=/developers/pricing">Get Started Free</Link>
             </Button>
             <Button asChild variant="outline" size="lg">
               <Link to="/pricing">Explore API Pricing</Link>
