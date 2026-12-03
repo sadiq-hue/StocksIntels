@@ -58,42 +58,52 @@ const SCHEME_BY_FUND = {
   'Ziidi Shariah Fund': 'Ziidi Shariah Money Market Fund',
 };
 
-async function ensureTable() {
-  try {
-    await pool.query(`
-      CREATE TABLE IF NOT EXISTS special_fund_schemes (
-        period TEXT NOT NULL,
-        scheme TEXT NOT NULL,
-        aum NUMERIC(20,2),
-        prev_aum NUMERIC(20,2),
-        pct_change NUMERIC(8,2),
-        market_share NUMERIC(8,2),
-        source TEXT,
-        source_url TEXT,
-        published_at TIMESTAMPTZ,
-        observation_date DATE,
-        ingested_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-        PRIMARY KEY (period, scheme)
-      );`);
-    await pool.query(`
-      CREATE TABLE IF NOT EXISTS special_fund_asset_classes (
-        period TEXT NOT NULL,
-        asset_class TEXT NOT NULL,
-        amount NUMERIC(20,2),
-        prev_amount NUMERIC(20,2),
-        proportion NUMERIC(8,2),
-        change_pct NUMERIC(10,2),
-        source TEXT,
-        source_url TEXT,
-        observation_date DATE,
-        ingested_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-        PRIMARY KEY (period, asset_class)
-      );`);
-    await pool.query('CREATE INDEX IF NOT EXISTS idx_sfs_period ON special_fund_schemes(period)');
-    await pool.query('CREATE INDEX IF NOT EXISTS idx_sfac_period ON special_fund_asset_classes(period)');
-  } catch (e) {
-    console.error('[CMAFunds] ensureTable failed:', e.message);
+// Run the DDL once per process. Re-running CREATE TABLE/INDEX on every funds
+// request caused lock contention with the parallel summary/build requests and
+// could stall the directory for tens of seconds.
+let ensureTablePromise = null;
+function ensureTable() {
+  if (!ensureTablePromise) {
+    ensureTablePromise = (async () => {
+      try {
+        await pool.query(`
+          CREATE TABLE IF NOT EXISTS special_fund_schemes (
+            period TEXT NOT NULL,
+            scheme TEXT NOT NULL,
+            aum NUMERIC(20,2),
+            prev_aum NUMERIC(20,2),
+            pct_change NUMERIC(8,2),
+            market_share NUMERIC(8,2),
+            source TEXT,
+            source_url TEXT,
+            published_at TIMESTAMPTZ,
+            observation_date DATE,
+            ingested_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            PRIMARY KEY (period, scheme)
+          );`);
+        await pool.query(`
+          CREATE TABLE IF NOT EXISTS special_fund_asset_classes (
+            period TEXT NOT NULL,
+            asset_class TEXT NOT NULL,
+            amount NUMERIC(20,2),
+            prev_amount NUMERIC(20,2),
+            proportion NUMERIC(8,2),
+            change_pct NUMERIC(10,2),
+            source TEXT,
+            source_url TEXT,
+            observation_date DATE,
+            ingested_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            PRIMARY KEY (period, asset_class)
+          );`);
+        await pool.query('CREATE INDEX IF NOT EXISTS idx_sfs_period ON special_fund_schemes(period)');
+        await pool.query('CREATE INDEX IF NOT EXISTS idx_sfac_period ON special_fund_asset_classes(period)');
+      } catch (e) {
+        console.error('[CMAFunds] ensureTable failed:', e.message);
+        ensureTablePromise = null; // retry on the next request
+      }
+    })();
   }
+  return ensureTablePromise;
 }
 
 function execFileP(cmd, args) {

@@ -126,6 +126,9 @@ services:
       LLM_TIMEOUT: ${LLM_TIMEOUT:-240000}
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      # NVIDIA_API_KEY / NVIDIA_MODEL are server-only secrets loaded from
+      # env_file: .env below, so a deploy that rewrites the host .env cannot
+      # blank them out with an unresolved ${...} substitution here.
       MODAL_URL: ${MODAL_URL:-}
       # Azure AI Foundry vars are provided by `env_file: .env` below. Do NOT add
       # them to this environment block: an unresolved `${VAR:-}` here would
@@ -201,6 +204,7 @@ services:
       LLM_TIMEOUT: ${LLM_TIMEOUT:-240000}
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      # NVIDIA_API_KEY / NVIDIA_MODEL are loaded from env_file: .env (server-only).
       MODAL_URL: ${MODAL_URL:-}
     volumes:
       - uploads:/app/backend/uploads

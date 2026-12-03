@@ -31,6 +31,9 @@ function scheduleLlm(fn) {
 // this, a rate-limited Mistral adds tens of seconds of backoff per call.
 let _mistralDownUntil = 0;
 let _geminiDownUntil = 0;
+let _nvidiaDownUntil = 0;
+
+const NVIDIA_DEFAULT_MODEL = 'nvidia/nemotron-3-ultra-550b-a55b';
 
 async function generateViaMistral(prompt, system, maxTokens, temperature) {
   // Read the key live from env at call time (a later dotenv override/load elsewhere in the
@@ -107,6 +110,77 @@ async function generateViaGemini(prompt, system, maxTokens, temperature) {
     }
   }
   throw lastErr;
+}
+
+// NVIDIA NIM (OpenAI-compatible chat completions). Used first for fund
+// research so the longer, cited research notes run on a stronger model.
+async function generateViaNvidia(prompt, system, maxTokens, temperature) {
+  const apiKey = process.env.NVIDIA_API_KEY;
+  if (!apiKey) throw new Error('NVIDIA_API_KEY not set at call time');
+  const model = process.env.NVIDIA_MODEL || NVIDIA_DEFAULT_MODEL;
+  const timeout = parseInt(process.env.NVIDIA_TIMEOUT || '180000', 10);
+  let lastErr;
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    try {
+      const res = await axios.post('https://integrate.api.nvidia.com/v1/chat/completions', {
+        model,
+        messages: [
+          { role: 'system', content: system || SYSTEM_PROMPT },
+          { role: 'user', content: prompt },
+        ],
+        max_tokens: maxTokens,
+        temperature,
+        stream: false,
+      }, {
+        timeout,
+        proxy: false,
+        headers: { Authorization: `Bearer ${apiKey}`, Accept: 'application/json' },
+      });
+      const msg = res.data?.choices?.[0]?.message || {};
+      // Reasoning models can put the answer in either field depending on the
+      // token budget; prefer content, then reasoning_content.
+      const text = String(msg.content || msg.reasoning_content || '').trim();
+      if (!text) throw new Error('empty NVIDIA response');
+      return text;
+    } catch (err) {
+      lastErr = err;
+      const status = err.response?.status;
+      if (attempt < 2 && (status === 429 || status >= 500 || status === undefined)) {
+        await new Promise(r => setTimeout(r, 1500 * attempt));
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw lastErr;
+}
+
+// Research generation: NVIDIA first, then the existing Ollama/Mistral/Gemini
+// fallback chain. Returns the provider/model so the UI can label the answer.
+async function generateResearch(prompt, options = {}) {
+  const { temperature = 0.2, maxTokens = 1200, system } = options;
+  const errors = [];
+  if (process.env.NVIDIA_API_KEY && Date.now() > _nvidiaDownUntil) {
+    try {
+      const text = await generateViaNvidia(prompt, system, maxTokens, temperature);
+      return { text, provider: 'nvidia', model: process.env.NVIDIA_MODEL || NVIDIA_DEFAULT_MODEL };
+    } catch (e) {
+      const status = e.response?.status;
+      if (status === 401 || status === 403 || status === 429 || status >= 500 || status === undefined) {
+        _nvidiaDownUntil = Date.now() + (status === 401 || status === 403 ? 30 * 60 * 1000 : 2 * 60 * 1000);
+      }
+      errors.push('nvidia: ' + e.message);
+    }
+  } else if (process.env.NVIDIA_API_KEY) {
+    errors.push('nvidia: cooling down after failure');
+  }
+  try {
+    const text = await generate(prompt, { temperature, maxTokens, system });
+    return { text, provider: 'fallback', model: process.env.MISTRAL_MODEL || process.env.GEMINI_MODEL || null };
+  } catch (e) {
+    errors.push('fallback: ' + e.message);
+    throw new Error('No LLM backend available (' + errors.join('; ') + ')');
+  }
 }
 
 async function generate(prompt, options = {}) {
@@ -346,7 +420,7 @@ ${ctx}`;
 }
 
 module.exports = {
-  generate, generateNseSummary, generateStoryOfWeek, generateMilestone,
+  generate, generateResearch, generateViaNvidia, generateNseSummary, generateStoryOfWeek, generateMilestone,
   generateGlobalTheme, generateWhatToWatch, generateNseGlobalConnection,
   generateAiSignalContext, generateAnalystTake, generateEarningsAnalysis,
   generateMacroBackdrop, generateDailyGlobalConnection,

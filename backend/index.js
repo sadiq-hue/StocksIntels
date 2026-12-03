@@ -6904,7 +6904,7 @@ app.get('/api/etfs/:ticker', requireApiKeyTier('free'), async (req, res) => {
 // Kenya-first research layer for unit trusts / CIS / REITs / ETFs.
 // Read access = any active subscription (or 7-day trial). Advanced comparison
 // and AI research = Premium tier. Ingestion = admin only.
-const SF_TIER_RANK = { free: 0, core: 1, pro: 2, premium: 3, institutional: 4 };
+const SF_TIER_RANK = { free: 0, core: 1, starter: 1, pro: 2, 'api-pro': 2, premium: 3, institutional: 4, enterprise: 4 };
 function sfTierRank(u) { return SF_TIER_RANK[String(u?.subscription_tier || 'free').toLowerCase()] ?? 0; }
 function sfWithinTrial(u) {
   if (!u?.trial_start_date) return false;
@@ -6944,7 +6944,7 @@ app.get('/api/special-funds/context', authenticateToken, requireActiveSubscripti
   } catch (error) { res.status(500).json({ error: 'An unexpected error occurred' }); }
 });
 
-app.get('/api/special-funds/compare', authenticateToken, requireActiveSubscription, requireFundTier('premium'), async (req, res) => {
+app.get('/api/special-funds/compare', authenticateToken, requireActiveSubscription, requireFundTier('pro'), async (req, res) => {
   try {
     const ids = String(req.query.ids || '').split(',').map(s => s.trim()).filter(Boolean);
     if (ids.length < 2) return res.status(400).json({ error: 'Select at least two funds to compare' });
@@ -6978,90 +6978,266 @@ app.get('/api/special-funds/:id', authenticateToken, requireActiveSubscription, 
   } catch (error) { res.status(500).json({ error: 'An unexpected error occurred' }); }
 });
 
-// Grounded AI research — answers strictly from the fund record (cited), never
-// invents figures and never guarantees returns.
-app.post('/api/special-funds/:id/ai', authenticateToken, requireActiveSubscription, requireFundTier('premium'), async (req, res) => {
+// Grounded AI research — answers strictly from platform data (fund record, CMA
+// scheme/industry context, peers and recent news), never invents figures and
+// never guarantees returns. NVIDIA is the primary model; other providers and a
+// deterministic digest are fallbacks.
+const FUND_RESEARCH_SYSTEM = 'You are the StocksIntels fund research analyst. You write careful, cited research for Kenyan and African collective investment schemes. You are factual, concise and explicit about missing data. You never give personalised financial advice, never guarantee returns, and never invent numbers.';
+const fundResearchCache = new Map();
+const FUND_RESEARCH_CACHE_MS = 60 * 60 * 1000;
+const fundResearchJobs = new Map();
+const FUND_RESEARCH_JOB_TTL_MS = 15 * 60 * 1000;
+
+function cleanupResearchJobs() {
+  const now = Date.now();
+  for (const [id, job] of fundResearchJobs) {
+    if (now - job.createdAt > FUND_RESEARCH_JOB_TTL_MS) fundResearchJobs.delete(id);
+  }
+}
+
+function pickNewsFields(n) {
+  const headline = n.headline || n.title || n.summary || '';
+  return {
+    headline: String(headline).slice(0, 220),
+    source: n.source || n.provider || '',
+    url: n.url || n.link || '',
+    publishedAt: n.publishedAt || n.published_at || n.date || n.time || null,
+  };
+}
+
+app.post('/api/special-funds/:id/ai', authenticateToken, requireActiveSubscription, requireFundTier('pro'), async (req, res) => {
   try {
     const fund = await specialFunds.getFund(req.params.id);
     if (!fund) return res.status(404).json({ error: 'Fund not found' });
-    const question = String(req.body?.question || '').slice(0, 500).trim();
-    if (!question) return res.status(400).json({ error: 'A question is required' });
+    const mode = String(req.body?.mode || 'qa').toLowerCase() === 'report' ? 'report' : 'qa';
+    const question = String(req.body?.question || '').slice(0, 600).trim();
+    if (mode === 'qa' && !question) return res.status(400).json({ error: 'A question is required' });
 
     const FIELD_LABELS = {
       minInvestment: 'minimum investment', managementFeePct: 'management fee', expenseRatioPct: 'expense ratio',
-      otherFees: 'other charges', yieldPct: 'yield', oneYearReturnPct: '1-year return',
-      threeYearReturnPct: '3-year return', nav: 'NAV / unit price', aum: 'assets under management',
-      observationDate: 'as-of date', inceptionYear: 'inception year', riskLevel: 'risk classification',
-      liquidity: 'liquidity', objective: 'objective',
+      otherFees: 'other charges', yieldPct: 'yield', ytdReturnPct: 'year-to-date return',
+      oneYearReturnPct: '1-year return', threeYearReturnPct: '3-year return', nav: 'NAV / unit price',
+      aum: 'assets under management', inceptionYear: 'inception year', riskLevel: 'risk classification',
+      liquidity: 'liquidity', objective: 'objective', holdings: 'portfolio holdings', documents: 'fund documents',
     };
     const record = {
-      name: fund.name, manager: fund.manager, category: fund.category, structure: fund.structure,
-      currency: fund.currency, riskLevel: fund.riskLevel, liquidity: fund.liquidity, shariaCompliant: fund.shariaCompliant,
-      objective: fund.objective, inceptionYear: fund.inceptionYear, minInvestment: fund.minInvestment,
-      managementFeePct: fund.managementFeePct, expenseRatioPct: fund.expenseRatioPct, otherFees: fund.otherFees,
-      yieldPct: fund.yieldPct, oneYearReturnPct: fund.oneYearReturnPct, threeYearReturnPct: fund.threeYearReturnPct,
+      id: fund.id, name: fund.name, manager: fund.manager, category: fund.category, structure: fund.structure,
+      currency: fund.currency, country: fund.country, listing: fund.listing,
+      riskLevel: fund.riskLevel, liquidity: fund.liquidity, assetClass: fund.assetClass,
+      shariaCompliant: fund.shariaCompliant, objective: fund.objective, inceptionYear: fund.inceptionYear,
+      minInvestment: fund.minInvestment, managementFeePct: fund.managementFeePct, expenseRatioPct: fund.expenseRatioPct,
+      otherFees: fund.otherFees, yieldPct: fund.yieldPct, ytdReturnPct: fund.ytdReturnPct,
+      oneYearReturnPct: fund.oneYearReturnPct, threeYearReturnPct: fund.threeYearReturnPct,
       nav: fund.nav, aum: fund.aum, benchmarks: fund.benchmarks,
-      observationDate: fund.observationDate, dataSource: fund.dataSource,
+      holdings: Array.isArray(fund.holdings) ? fund.holdings.slice(0, 12) : fund.holdings,
+      documents: Array.isArray(fund.documents) ? fund.documents.slice(0, 8) : fund.documents,
+      dataSource: fund.dataSource, sourceUrl: fund.sourceUrl, publishedAt: fund.publishedAt,
+      observationDate: fund.observationDate, dataStatus: fund.dataStatus, updatedAt: fund.updatedAt,
     };
-    const missingKeys = Object.entries(record).filter(([k, v]) => (v === null || v === undefined) && FIELD_LABELS[k]).map(([k]) => k);
-    const missing = missingKeys.map(k => FIELD_LABELS[k]);
+    const isEmpty = (v) => v === null || v === undefined || (Array.isArray(v) && v.length === 0);
+    const missing = Object.entries(record)
+      .filter(([k, v]) => isEmpty(v) && FIELD_LABELS[k])
+      .map(([k]) => FIELD_LABELS[k]);
 
-    // Human-readable digest of the figures we DO hold (so the answer cites real data).
-    const digest = [];
-    if (fund.minInvestment != null) digest.push(`minimum investment ${fund.minInvestment} ${fund.currency || ''}`.trim());
-    if (fund.managementFeePct != null) digest.push(`management fee ${fund.managementFeePct}% p.a.`);
-    if (fund.expenseRatioPct != null) digest.push(`expense ratio ${fund.expenseRatioPct}%`);
-    if (fund.otherFees) digest.push(`other charges: ${fund.otherFees}`);
-    if (fund.yieldPct != null) digest.push(`yield ${fund.yieldPct}%`);
-    if (fund.oneYearReturnPct != null) digest.push(`1-year return ${fund.oneYearReturnPct}%`);
-    if (fund.threeYearReturnPct != null) digest.push(`3-year return ${fund.threeYearReturnPct}%`);
-    if (fund.nav != null) digest.push(`NAV / unit price ${fund.nav}`);
-    if (fund.aum != null) digest.push(`assets under management ${fund.aum}`);
-    if (fund.inceptionYear != null) digest.push(`inception year ${fund.inceptionYear}`);
+    // Build the broader research context in parallel. News is best-effort with a
+    // short timeout so a slow feed never blocks the research request.
+    const newsPromise = getAllNews(120).catch(() => []);
+    const [schemeContext, industry, peerFunds, newsRaw] = await Promise.all([
+      cmaFundReports.getSchemeContextForFund(fund).catch(() => null),
+      cmaFundReports.getContext().catch(() => null),
+      specialFunds.listFunds({ category: fund.category, country: fund.country || 'Kenya', limit: 12 }).catch(() => []),
+      Promise.race([newsPromise, new Promise((r) => setTimeout(() => r([]), 4000))]),
+    ]);
 
-    let answer = null;
-    try {
-      const { generate } = require('./llmService');
-      const prompt = `You are the fund research assistant for StocksIntels (African markets). You are answering about exactly ONE fund and must ONLY ever discuss that fund:
-FUND NAME: ${fund.name}
-FUND MANAGER: ${fund.manager || 'not recorded'}
-FUND CATEGORY: ${fund.category || 'not recorded'}
+    const industrySummary = industry && industry.period ? {
+      period: industry.period,
+      totalAum: industry.totalAum,
+      source: industry.source,
+      observationDate: industry.observationDate,
+      assetClasses: (industry.assetClasses || []).slice(0, 6).map((a) => ({
+        assetClass: a.assetClass, proportion: a.proportion, changePct: a.changePct,
+      })),
+      topSchemes: (industry.schemes || []).slice(0, 5).map((s) => ({
+        scheme: s.scheme, marketShare: s.marketShare, pctChange: s.pctChange,
+      })),
+    } : null;
 
-Answer the user's question directly and first, in plain English (3-5 sentences, no markdown). Hard rules:
-- Only discuss ${fund.name}. Never name or describe any other fund or company as the subject.
-- Use ONLY the fund record JSON below. Cite the figures you use in plain language (e.g. "the published 1-year return").
-- If the record does not contain the figure the user asks about, say plainly that it has not been published yet for this fund (for example: "The minimum investment for ${fund.name} has not been published in our records yet."). Never estimate, infer, round or invent any number.
-- Never use the word "metadata" and never list internal field names.
-- Never present past or current performance as a guarantee of future results.
+    const peers = (peerFunds || [])
+      .filter((p) => p.id !== fund.id)
+      .map((p) => ({
+        name: p.name, manager: p.manager, riskLevel: p.riskLevel,
+        yieldPct: p.yieldPct, oneYearReturnPct: p.oneYearReturnPct,
+        managementFeePct: p.managementFeePct, minInvestment: p.minInvestment,
+      }))
+      .slice(0, 6);
 
-FUND RECORD (JSON):
-${JSON.stringify(record, null, 1)}
+    const STOP = new Set(['fund', 'funds', 'trust', 'scheme', 'asset', 'assets', 'management', 'managers', 'investment', 'investments', 'capital', 'limited', 'group', 'money', 'market', 'markets', 'special', 'kenya', 'africa', 'bank', 'insurance']);
+    const terms = new Set();
+    for (const t of [fund.manager, fund.name]) {
+      if (!t) continue;
+      const s = String(t).toLowerCase();
+      terms.add(s);
+      for (const w of s.split(/[^a-z0-9]+/)) {
+        if (w.length >= 4 && !STOP.has(w)) terms.add(w);
+      }
+    }
+    const recentNews = (newsRaw || [])
+      .filter((n) => {
+        const hay = `${n.headline || n.title || ''} ${n.summary || n.excerpt || ''}`.toLowerCase();
+        return Array.from(terms).some((t) => t && hay.includes(t));
+      })
+      .slice(0, 5)
+      .map(pickNewsFields)
+      .filter((n) => n.headline);
 
-USER QUESTION: ${question}`;
-      answer = await generate(prompt, { maxTokens: 420, temperature: 0.2 });
-    } catch (e) { /* fall through to a deterministic, record-grounded fallback */ }
-
-    if (!answer || !String(answer).trim()) {
-      const bits = [];
-      bits.push(`${fund.name} is a ${fund.category || 'collective investment'} fund managed by ${fund.manager || 'its manager'}${fund.currency ? ` (${fund.currency})` : ''}.`);
-      if (fund.riskLevel) bits.push(`Its risk classification is ${fund.riskLevel}.`);
-      if (fund.objective) bits.push(fund.objective);
-      if (digest.length) bits.push(`Published figures: ${digest.join('; ')}.`);
-      else bits.push('No fee or performance figures have been published for this fund yet.');
-      answer = bits.join(' ');
+    const context = { fund: record, schemeContext, industry: industrySummary, peers, recentNews, missing };
+    const cacheKey = `${fund.id}:${mode}:${question}`;
+    const cached = fundResearchCache.get(cacheKey);
+    if (cached && Date.now() - cached.at < FUND_RESEARCH_CACHE_MS) {
+      return res.json({ ...cached.payload, cached: true });
     }
 
-    res.json({
-      success: true,
-      answer,
-      sources: [
-        { field: 'record', label: fund.dataSource || 'Fund record' },
-        { field: 'asOf', label: fund.observationDate || fund.updatedAt || null },
-      ],
-      missing,
-      disclaimer: 'Historical performance is not a guarantee of future results.',
-    });
-  } catch (error) { res.status(500).json({ error: 'An unexpected error occurred' }); }
+    const task = mode === 'report'
+      ? 'Write a comprehensive research note for a retail investor considering this fund.'
+      : `Answer the user's question directly and first: "${question}".`;
+    const prompt = `${task}
+
+Use ONLY the CONTEXT JSON below. Do not use outside facts about the fund, and never invent, estimate, round or infer a number.
+
+RULES:
+- If a figure is not in the context, say it is "not published in our records" and do not guess it.
+- Clearly distinguish fund-level figures from umbrella-scheme or industry-level figures.
+- Cite the source and as-of date when you quote a figure.
+- Never mention internal field names (for example riskLevel, yieldPct, managementFeePct) or the word "metadata". Say "our records" or "the published fund data" instead.
+- Never present past performance as a guarantee of future results and do not give personalised financial advice.
+- Use plain text only: no markdown symbols (no **, #, | or tables). Short paragraphs are fine.
+${mode === 'report' ? `- Aim for a thorough note of roughly 600-800 words.
+- Cover these sections with numbered headings:
+1. Fund snapshot
+2. Performance and yield
+3. Fees and minimum investment
+4. Scheme and industry context
+5. Peer comparison (only the peers in the context)
+6. Risks and suitability
+7. Data gaps and questions to ask the manager
+8. Bottom line` : '- Keep the answer under 200 words unless the question genuinely needs more detail.'}
+
+CONTEXT JSON:
+${JSON.stringify(context, null, 2)}`;
+
+    const buildPayload = async () => {
+      let result = null;
+      try {
+        const { generateResearch } = require('./llmService');
+        result = await generateResearch(prompt, {
+          maxTokens: mode === 'report' ? 2200 : 900,
+          temperature: 0.2,
+          system: FUND_RESEARCH_SYSTEM,
+        });
+      } catch (e) {
+        console.warn('[FundResearch] LLM unavailable:', e.message);
+      }
+
+      let answer = result?.text ? String(result.text).trim() : '';
+      let provider = result?.provider || 'deterministic';
+      let model = result?.model || null;
+
+      if (!answer) {
+        const bits = [];
+        bits.push(`${fund.name} is a ${fund.category || 'collective investment'} ${fund.structure || 'fund'} managed by ${fund.manager || 'its manager'}${fund.currency ? ` (${fund.currency})` : ''}.`);
+        if (fund.riskLevel) bits.push(`Its published risk classification is ${fund.riskLevel}.`);
+        if (fund.objective) bits.push(fund.objective);
+        const figures = [];
+        if (fund.minInvestment != null) figures.push(`minimum investment ${fund.minInvestment} ${fund.currency || ''}`.trim());
+        if (fund.managementFeePct != null) figures.push(`management fee ${fund.managementFeePct}% p.a.`);
+        if (fund.expenseRatioPct != null) figures.push(`expense ratio ${fund.expenseRatioPct}%`);
+        if (fund.yieldPct != null) figures.push(`yield ${fund.yieldPct}%`);
+        if (fund.oneYearReturnPct != null) figures.push(`1-year return ${fund.oneYearReturnPct}%`);
+        if (fund.threeYearReturnPct != null) figures.push(`3-year return ${fund.threeYearReturnPct}%`);
+        if (fund.aum != null) figures.push(`assets under management ${fund.aum}`);
+        if (schemeContext) {
+          figures.push(`umbrella scheme ${schemeContext.scheme} held AUM of ${schemeContext.aum} (${schemeContext.marketShare}% market share)`);
+        }
+        bits.push(figures.length ? `Published figures: ${figures.join('; ')}.` : 'No fee, yield or return figures have been published for this fund yet.');
+        if (peers.length) bits.push(`Published peers include ${peers.map((p) => p.name).join(', ')}.`);
+        if (recentNews.length) bits.push(`Recent coverage: ${recentNews.map((n) => n.headline).join(' | ')}.`);
+        bits.push('A full narrative is temporarily unavailable; the figures above come from the stored record and CMA context.');
+        answer = bits.join(' ');
+        provider = 'deterministic';
+        model = null;
+      }
+
+      const payload = {
+        success: true,
+        mode,
+        answer,
+        provider,
+        model,
+        sources: [
+          { field: 'fund', label: fund.dataSource || 'StocksIntels fund record', asOf: fund.observationDate || fund.updatedAt || null },
+          ...(schemeContext ? [{ field: 'scheme', label: `${schemeContext.scheme} (CMA scheme AUM)`, asOf: schemeContext.observationDate || null }] : []),
+          ...(industrySummary ? [{ field: 'industry', label: industrySummary.source || 'CMA quarterly bulletin', asOf: industrySummary.observationDate || null }] : []),
+          ...(peers.length ? [{ field: 'peers', label: `${peers.length} peer funds in the same category` }] : []),
+          ...recentNews.map((n) => ({ field: 'news', label: n.headline, source: n.source, asOf: n.publishedAt })),
+        ],
+        missing,
+        disclaimer: 'This research is for information only, not financial advice. Historical performance is not a guarantee of future results.',
+        context: {
+          scheme: Boolean(schemeContext),
+          industryPeriod: industrySummary?.period || null,
+          peers: peers.length,
+          news: recentNews.length,
+        },
+      };
+
+      fundResearchCache.set(cacheKey, { at: Date.now(), payload });
+      if (fundResearchCache.size > 300) {
+        const oldest = [...fundResearchCache.entries()].sort((a, b) => a[1].at - b[1].at)[0];
+        if (oldest) fundResearchCache.delete(oldest[0]);
+      }
+      return payload;
+    };
+
+    // Synchronous mode for tests / explicit callers. The portal uses the async
+    // job below so a 60-90s model call never hits the reverse proxy timeout.
+    if (req.body?.wait === true) {
+      const payload = await buildPayload();
+      return res.json(payload);
+    }
+
+    cleanupResearchJobs();
+    const jobId = crypto.randomUUID();
+    const job = { id: jobId, userId: req.user.id, fundId: fund.id, mode, status: 'pending', createdAt: Date.now() };
+    fundResearchJobs.set(jobId, job);
+    buildPayload()
+      .then((payload) => {
+        if (fundResearchJobs.has(jobId)) fundResearchJobs.set(jobId, { ...job, status: 'done', payload });
+      })
+      .catch((err) => {
+        if (fundResearchJobs.has(jobId)) fundResearchJobs.set(jobId, { ...job, status: 'error', error: err.message || 'Research generation failed' });
+      });
+    return res.json({ success: true, status: 'pending', jobId, mode });
+  } catch (error) {
+    console.error('[FundResearch] error:', error.message);
+    res.status(500).json({ error: 'An unexpected error occurred' });
+  }
+});
+
+// Poll a long-running fund research job started by POST /:id/ai.
+app.get('/api/special-funds/:id/ai/:jobId', authenticateToken, requireActiveSubscription, requireFundTier('pro'), async (req, res) => {
+  try {
+    cleanupResearchJobs();
+    const job = fundResearchJobs.get(req.params.jobId);
+    if (!job || job.userId !== req.user.id || job.fundId !== req.params.id) {
+      return res.status(404).json({ error: 'Research job not found or expired. Please start again.', code: 'JOB_NOT_FOUND' });
+    }
+    if (job.status === 'done') return res.json({ ...job.payload, jobId: job.id });
+    if (job.status === 'error') return res.status(500).json({ error: job.error || 'Research generation failed', code: 'RESEARCH_FAILED', jobId: job.id });
+    return res.json({ success: true, status: 'pending', jobId: job.id, mode: job.mode });
+  } catch (error) {
+    console.error('[FundResearch] job poll error:', error.message);
+    res.status(500).json({ error: 'Failed to check research status' });
+  }
 });
 
 // Admin ingestion: upsert a fund from an official source (with dates).
@@ -14197,6 +14373,10 @@ async function initDatabase() {
       read BOOLEAN DEFAULT false, link TEXT,
       created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
     );`);
+    // The price-alert dedupe query filters user + type + created_at for every
+    // user on each signal; without this index it scans/sorts and can saturate
+    // the DB, slowing unrelated pages such as managed funds.
+    await pool.query('CREATE INDEX IF NOT EXISTS idx_notifications_user_type_created ON notifications (user_id, type, created_at DESC)').catch(() => {});
 
     try {
       const { ensureTable: ensurePushTable } = require('./pushService');
