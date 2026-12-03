@@ -16714,6 +16714,9 @@ app.use((err, _req, res, _next) => {
   if (err.name === 'JsonWebTokenError' || err.name === 'TokenExpiredError') {
     return res.status(401).json({ error: 'Invalid or expired token', code: 'TOKEN_INVALID' });
   }
+  if (err.type === 'entity.parse.failed') {
+    return res.status(400).json({ error: 'Invalid JSON body', code: 'INVALID_JSON' });
+  }
   console.error('[UNEXPECTED]', err.stack || err.message);
   res.status(500).json({ error: 'An unexpected error occurred', code: 'INTERNAL_ERROR' });
 });
