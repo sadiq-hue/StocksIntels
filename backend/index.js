@@ -6987,12 +6987,61 @@ const fundResearchCache = new Map();
 const FUND_RESEARCH_CACHE_MS = 60 * 60 * 1000;
 const fundResearchJobs = new Map();
 const FUND_RESEARCH_JOB_TTL_MS = 15 * 60 * 1000;
+const fundResearchConversations = new Map();
+const FUND_RESEARCH_CONVERSATION_TTL_MS = 2 * 60 * 60 * 1000;
+const FUND_RESEARCH_HISTORY_LIMIT = 8;
+const FUND_RESEARCH_HISTORY_CHARS = 1200;
 
 function cleanupResearchJobs() {
   const now = Date.now();
   for (const [id, job] of fundResearchJobs) {
     if (now - job.createdAt > FUND_RESEARCH_JOB_TTL_MS) fundResearchJobs.delete(id);
   }
+}
+
+function cleanupResearchConversations() {
+  const now = Date.now();
+  for (const [id, conversation] of fundResearchConversations) {
+    if (now - conversation.updatedAt > FUND_RESEARCH_CONVERSATION_TTL_MS) fundResearchConversations.delete(id);
+  }
+}
+
+function getResearchConversation(req, fundId) {
+  cleanupResearchConversations();
+  const requestedId = String(req.body?.conversationId || '').trim();
+  if (requestedId) {
+    const existing = fundResearchConversations.get(requestedId);
+    if (existing && existing.userId === req.user.id && existing.fundId === fundId) return existing;
+  }
+  const conversation = {
+    id: crypto.randomUUID(),
+    userId: req.user.id,
+    fundId,
+    messages: [],
+    createdAt: Date.now(),
+    updatedAt: Date.now(),
+  };
+  fundResearchConversations.set(conversation.id, conversation);
+  return conversation;
+}
+
+function conversationHistory(conversation) {
+  const messages = (conversation?.messages || []).slice(-FUND_RESEARCH_HISTORY_LIMIT);
+  if (!messages.length) return '';
+  return messages.map((m) => {
+    const full = String(m.content || '').replace(/\s+/g, ' ').trim();
+    const text = full.length > FUND_RESEARCH_HISTORY_CHARS
+      ? `${full.slice(0, 800)} … ${full.slice(-400)}`
+      : full;
+    return `${m.role === 'user' ? 'User' : 'Assistant'}: ${text}`;
+  }).join('\n\n');
+}
+
+function appendConversationMessage(conversation, role, content) {
+  if (!conversation || !content) return;
+  conversation.messages.push({ role, content: String(content), at: Date.now() });
+  if (conversation.messages.length > 12) conversation.messages = conversation.messages.slice(-12);
+  conversation.updatedAt = Date.now();
 }
 
 function pickNewsFields(n) {
@@ -7012,6 +7061,10 @@ app.post('/api/special-funds/:id/ai', authenticateToken, requireActiveSubscripti
     const mode = String(req.body?.mode || 'qa').toLowerCase() === 'report' ? 'report' : 'qa';
     const question = String(req.body?.question || '').slice(0, 600).trim();
     if (mode === 'qa' && !question) return res.status(400).json({ error: 'A question is required' });
+
+    const conversation = getResearchConversation(req, fund.id);
+    const priorHistory = conversationHistory(conversation);
+    const userText = mode === 'report' ? 'Full research report' : question;
 
     const FIELD_LABELS = {
       minInvestment: 'minimum investment', managementFeePct: 'management fee', expenseRatioPct: 'expense ratio',
@@ -7093,17 +7146,79 @@ app.post('/api/special-funds/:id/ai', authenticateToken, requireActiveSubscripti
       .map(pickNewsFields)
       .filter((n) => n.headline);
 
-    const context = { fund: record, schemeContext, industry: industrySummary, peers, recentNews, missing };
+    // Country-level screening snapshot so follow-ups like "is there a fund
+    // with a yield above 200%?" can be answered from the full universe, not
+    // just the selected fund and its six peers.
+    let marketSnapshot = null;
+    try {
+      const snapCountry = fund.country || 'Kenya';
+      const [statsRes, topYieldRes, topReturnRes] = await Promise.all([
+        pool.query(
+          `SELECT COUNT(*)::int AS total,
+                  COUNT(*) FILTER (WHERE yield_pct IS NOT NULL)::int AS with_yield,
+                  MAX(yield_pct) AS max_yield,
+                  MAX(one_year_return_pct) AS max_one_year,
+                  COUNT(*) FILTER (WHERE yield_pct > 10)::int AS yield_gt_10,
+                  COUNT(*) FILTER (WHERE yield_pct > 50)::int AS yield_gt_50,
+                  COUNT(*) FILTER (WHERE yield_pct > 100)::int AS yield_gt_100,
+                  COUNT(*) FILTER (WHERE yield_pct > 200)::int AS yield_gt_200,
+                  COUNT(*) FILTER (WHERE one_year_return_pct > 200)::int AS return_gt_200
+           FROM special_funds WHERE COALESCE(country, 'Kenya') = $1`,
+          [snapCountry]
+        ),
+        pool.query(
+          `SELECT name, manager, yield_pct, one_year_return_pct FROM special_funds
+           WHERE COALESCE(country, 'Kenya') = $1 AND yield_pct IS NOT NULL
+           ORDER BY yield_pct DESC LIMIT 6`,
+          [snapCountry]
+        ),
+        pool.query(
+          `SELECT name, manager, yield_pct, one_year_return_pct FROM special_funds
+           WHERE COALESCE(country, 'Kenya') = $1 AND one_year_return_pct IS NOT NULL
+           ORDER BY one_year_return_pct DESC LIMIT 6`,
+          [snapCountry]
+        ),
+      ]);
+      const s = statsRes.rows[0] || {};
+      const num = (v) => (v === null || v === undefined ? null : Number(v));
+      const shape = (r) => ({
+        name: r.name, manager: r.manager,
+        yieldPct: num(r.yield_pct), oneYearReturnPct: num(r.one_year_return_pct),
+      });
+      marketSnapshot = {
+        country: snapCountry,
+        totalFunds: s.total || 0,
+        fundsWithPublishedYield: s.with_yield || 0,
+        maxYieldPct: num(s.max_yield),
+        maxOneYearReturnPct: num(s.max_one_year),
+        fundsWithYieldAbove10Pct: s.yield_gt_10 || 0,
+        fundsWithYieldAbove50Pct: s.yield_gt_50 || 0,
+        fundsWithYieldAbove100Pct: s.yield_gt_100 || 0,
+        fundsWithYieldAbove200Pct: s.yield_gt_200 || 0,
+        fundsWithOneYearReturnAbove200Pct: s.return_gt_200 || 0,
+        topYields: topYieldRes.rows.map(shape),
+        topOneYearReturns: topReturnRes.rows.map(shape),
+      };
+    } catch (e) {
+      console.warn('[FundResearch] market snapshot failed:', e.message);
+    }
+
+    const context = { fund: record, schemeContext, industry: industrySummary, peers, recentNews, marketSnapshot, missing };
     const cacheKey = `${fund.id}:${mode}:${question}`;
     const cached = fundResearchCache.get(cacheKey);
     if (cached && Date.now() - cached.at < FUND_RESEARCH_CACHE_MS) {
-      return res.json({ ...cached.payload, cached: true });
+      appendConversationMessage(conversation, 'user', userText);
+      appendConversationMessage(conversation, 'assistant', cached.payload.answer);
+      return res.json({ ...cached.payload, cached: true, conversationId: conversation.id });
     }
 
     const task = mode === 'report'
-      ? 'Write a comprehensive research note for a retail investor considering this fund.'
-      : `Answer the user's question directly and first: "${question}".`;
-    const prompt = `${task}
+      ? `Write a comprehensive research note for a retail investor considering ${fund.name}.`
+      : `Answer the user's latest question about ${fund.name} directly and first: "${question}". If the user refers to "it", "this fund", "that fund", "the previous answer" or asks a follow-up, resolve the reference from the CONVERSATION SO FAR.`;
+    const historyBlock = priorHistory
+      ? `CONVERSATION SO FAR (oldest first):\n${priorHistory}\n\n`
+      : '';
+    const prompt = `${historyBlock}${task}
 
 Use ONLY the CONTEXT JSON below. Do not use outside facts about the fund, and never invent, estimate, round or infer a number.
 
@@ -7111,6 +7226,8 @@ RULES:
 - If a figure is not in the context, say it is "not published in our records" and do not guess it.
 - Clearly distinguish fund-level figures from umbrella-scheme or industry-level figures.
 - CMA scheme and industry figures apply to Kenyan funds only. If this fund is from South Africa or Nigeria, do not use Kenyan industry figures for it.
+- For market-wide or screening questions (for example "is there a fund with a yield above 200%?"), use MARKET SNAPSHOT and the top lists. State the highest published figure and how many funds exceed the threshold; if none do, say so. Do not claim a fund exists unless it appears in the context.
+- In follow-up answers, use the conversation so far and do not repeat the entire previous answer unless the user asks for it.
 - Cite the source and as-of date when you quote a figure.
 - Never mention internal field names (for example riskLevel, yieldPct, managementFeePct), JSON, null values or the "missing-data list"; say "this is not published in our records" instead.
 - Never present past performance as a guarantee of future results and do not give personalised financial advice.
@@ -7206,21 +7323,27 @@ ${JSON.stringify(context, null, 2)}`;
     // job below so a 60-90s model call never hits the reverse proxy timeout.
     if (req.body?.wait === true) {
       const payload = await buildPayload();
-      return res.json(payload);
+      appendConversationMessage(conversation, 'user', userText);
+      appendConversationMessage(conversation, 'assistant', payload.answer);
+      return res.json({ ...payload, conversationId: conversation.id });
     }
 
     cleanupResearchJobs();
+    appendConversationMessage(conversation, 'user', userText);
     const jobId = crypto.randomUUID();
-    const job = { id: jobId, userId: req.user.id, fundId: fund.id, mode, status: 'pending', createdAt: Date.now() };
+    const job = { id: jobId, userId: req.user.id, fundId: fund.id, conversationId: conversation.id, mode, status: 'pending', createdAt: Date.now() };
     fundResearchJobs.set(jobId, job);
     buildPayload()
       .then((payload) => {
-        if (fundResearchJobs.has(jobId)) fundResearchJobs.set(jobId, { ...job, status: 'done', payload });
+        appendConversationMessage(conversation, 'assistant', payload.answer);
+        if (fundResearchJobs.has(jobId)) {
+          fundResearchJobs.set(jobId, { ...job, status: 'done', payload: { ...payload, conversationId: conversation.id } });
+        }
       })
       .catch((err) => {
         if (fundResearchJobs.has(jobId)) fundResearchJobs.set(jobId, { ...job, status: 'error', error: err.message || 'Research generation failed' });
       });
-    return res.json({ success: true, status: 'pending', jobId, mode });
+    return res.json({ success: true, status: 'pending', jobId, conversationId: conversation.id, mode });
   } catch (error) {
     console.error('[FundResearch] error:', error.message);
     res.status(500).json({ error: 'An unexpected error occurred' });
@@ -7236,8 +7359,8 @@ app.get('/api/special-funds/:id/ai/:jobId', authenticateToken, requireActiveSubs
       return res.status(404).json({ error: 'Research job not found or expired. Please start again.', code: 'JOB_NOT_FOUND' });
     }
     if (job.status === 'done') return res.json({ ...job.payload, jobId: job.id });
-    if (job.status === 'error') return res.status(500).json({ error: job.error || 'Research generation failed', code: 'RESEARCH_FAILED', jobId: job.id });
-    return res.json({ success: true, status: 'pending', jobId: job.id, mode: job.mode });
+    if (job.status === 'error') return res.status(500).json({ error: job.error || 'Research generation failed', code: 'RESEARCH_FAILED', jobId: job.id, conversationId: job.conversationId });
+    return res.json({ success: true, status: 'pending', jobId: job.id, conversationId: job.conversationId, mode: job.mode });
   } catch (error) {
     console.error('[FundResearch] job poll error:', error.message);
     res.status(500).json({ error: 'Failed to check research status' });

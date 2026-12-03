@@ -49,6 +49,22 @@ interface AiFundOption {
   country: string;
   category: string;
 }
+interface AiSource {
+  field?: string;
+  label?: string;
+  source?: string;
+  asOf?: string | null;
+}
+interface AiMessage {
+  role: "user" | "assistant";
+  content: string;
+  provider?: string;
+  model?: string | null;
+  sources?: AiSource[];
+  missing?: string[];
+  disclaimer?: string;
+  cached?: boolean;
+}
 interface Summary {
   totalFunds: number; categories: number; managers: number; currencies: number;
   verifiedFunds: number; fundsWithYield: number; latestDataDate: string | null;
@@ -141,15 +157,8 @@ export function SpecialFundsPage() {
   const [aiFundLoading, setAiFundLoading] = useState(false);
   const aiFundBoxRef = useRef<HTMLDivElement>(null);
   const [aiQ, setAiQ] = useState("");
-  const [aiAns, setAiAns] = useState<{
-    answer: string;
-    missing: string[];
-    disclaimer: string;
-    provider?: string;
-    model?: string | null;
-    sources?: Array<{ field?: string; label?: string; source?: string; asOf?: string | null }>;
-    cached?: boolean;
-  } | null>(null);
+  const [aiMessages, setAiMessages] = useState<AiMessage[]>([]);
+  const [aiConversationId, setAiConversationId] = useState<string | null>(null);
   const [aiLoading, setAiLoading] = useState(false);
   const [aiErr, setAiErr] = useState<string | null>(null);
 
@@ -216,34 +225,51 @@ export function SpecialFundsPage() {
     } finally { setCompareLoading(false); }
   }, [apiFetch, selected]);
 
+  const resetAiConversation = useCallback(() => {
+    setAiMessages([]);
+    setAiConversationId(null);
+    setAiErr(null);
+    setAiQ("");
+  }, []);
+
   const askAi = useCallback(async (mode: "qa" | "report" = "qa", questionOverride?: string) => {
     const question = (questionOverride ?? aiQ).trim();
     if (!aiFundId) return;
     if (mode === "qa" && !question) return;
-    setAiLoading(true); setAiErr(null); setAiAns(null);
+    setAiLoading(true);
+    setAiErr(null);
+    const userText = mode === "report" ? "Full research report" : question;
+    setAiMessages(prev => [...prev, { role: "user", content: userText }]);
+    setAiQ("");
 
-    const applyAnswer = (data: any) => {
-      setAiAns({
-        answer: data.answer,
-        missing: data.missing || [],
-        disclaimer: data.disclaimer || "",
+    const appendAssistant = (data: any) => {
+      setAiMessages(prev => [...prev, {
+        role: "assistant",
+        content: data.answer,
         provider: data.provider,
         model: data.model,
         sources: data.sources || [],
+        missing: data.missing || [],
+        disclaimer: data.disclaimer || "",
         cached: data.cached,
-      });
+      }]);
     };
 
     try {
       const res = await apiFetch(`/special-funds/${encodeURIComponent(aiFundId)}/ai`, {
         method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(mode === "report" ? { mode: "report" } : { mode: "qa", question }),
+        body: JSON.stringify({
+          mode,
+          ...(mode === "qa" ? { question } : {}),
+          ...(aiConversationId ? { conversationId: aiConversationId } : {}),
+        }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data?.error || "AI research failed");
+      if (data.conversationId) setAiConversationId(data.conversationId);
 
       if (data.answer) {
-        applyAnswer(data);
+        appendAssistant(data);
         return;
       }
       if (data.status !== "pending" || !data.jobId) {
@@ -258,23 +284,23 @@ export function SpecialFundsPage() {
         const poll = await apiFetch(`/special-funds/${encodeURIComponent(aiFundId)}/ai/${encodeURIComponent(data.jobId)}`);
         const pollData = await poll.json().catch(() => ({}));
         if (!poll.ok) throw new Error(pollData.error || "Research failed");
+        if (pollData.conversationId) setAiConversationId(pollData.conversationId);
         if (pollData.status === "pending") continue;
-        applyAnswer(pollData);
+        appendAssistant(pollData);
         return;
       }
       throw new Error("Research is taking longer than expected. Please try again.");
     } catch (e: any) {
       setAiErr(e?.message || "AI research failed");
     } finally { setAiLoading(false); }
-  }, [apiFetch, aiFundId, aiQ]);
+  }, [apiFetch, aiFundId, aiQ, aiConversationId]);
 
   const selectAiFund = (f: AiFundOption) => {
     setAiFundId(f.id);
     setAiSelectedFund(f);
     setAiFundQuery(f.name);
     setAiFundOpen(false);
-    setAiAns(null);
-    setAiErr(null);
+    resetAiConversation();
   };
 
   // Search the fund universe (Kenya / South Africa / Nigeria) for the AI
@@ -316,7 +342,8 @@ export function SpecialFundsPage() {
     setAiSelectedFund(null);
     setAiFundQuery("");
     setAiFundOpen(false);
-  }, [market]);
+    resetAiConversation();
+  }, [market, resetAiConversation]);
 
   const categories = facets?.categories || [];
   const managers = facets?.managers || [];
@@ -598,6 +625,7 @@ export function SpecialFundsPage() {
                       setAiSelectedFund(null);
                       setAiFundQuery("");
                       setAiFundOpen(false);
+                      resetAiConversation();
                     }}
                     className="h-10 rounded-lg border bg-background px-3 text-sm"
                     aria-label="Fund market"
@@ -664,8 +692,9 @@ export function SpecialFundsPage() {
                     value={aiQ}
                     onChange={e => setAiQ(e.target.value)}
                     onKeyDown={e => { if (e.key === "Enter") void askAi("qa"); }}
-                    placeholder="e.g. How does this fund compare with its peers?"
+                    placeholder={aiMessages.length > 0 ? "Ask a follow-up question…" : "e.g. How does this fund compare with its peers?"}
                     className="h-10 flex-1"
+                    disabled={aiLoading}
                   />
                   <Button className="h-10 bg-[#0D7490] hover:bg-[#0A5F7A]" disabled={!aiFundId || !aiQ.trim() || aiLoading} onClick={() => askAi("qa")}>
                     {aiLoading ? <Loader2 className="size-4 animate-spin" /> : "Ask"}
@@ -683,8 +712,9 @@ export function SpecialFundsPage() {
                     <button
                       key={p}
                       type="button"
+                      disabled={aiLoading}
                       onClick={() => { setAiQ(p); void askAi("qa", p); }}
-                      className="rounded-full border border-border px-2.5 py-1 text-[11px] text-muted-foreground transition-colors hover:border-[#0D7490] hover:text-[#0D7490]"
+                      className="rounded-full border border-border px-2.5 py-1 text-[11px] text-muted-foreground transition-colors hover:border-[#0D7490] hover:text-[#0D7490] disabled:cursor-not-allowed disabled:opacity-50"
                     >
                       {p}
                     </button>
@@ -692,7 +722,7 @@ export function SpecialFundsPage() {
                 </div>
                 <div className="flex flex-col gap-2 border-t border-border pt-3 sm:flex-row sm:items-center sm:justify-between">
                   <p className="text-[11px] text-muted-foreground">
-                    Grounded in the fund record, CMA scheme/industry data, peer funds and recent news. Full reports can take up to 90 seconds.
+                    Grounded in the fund record, market data, peer funds and recent news. Follow-up questions use the conversation so far. Full reports can take up to 90 seconds.
                   </p>
                   <Button
                     variant="outline"
@@ -706,50 +736,70 @@ export function SpecialFundsPage() {
                 </div>
               </Card>
 
-              {aiLoading && (
-                <div className="flex items-center gap-2 rounded-lg border border-dashed border-border p-3 text-xs text-muted-foreground">
-                  <Loader2 className="size-4 animate-spin text-[#0D7490]" />
-                  Researching the fund, its scheme, peers and recent coverage… this can take up to 90 seconds.
-                </div>
-              )}
               {aiErr && <p className="text-sm text-red-600">{aiErr}</p>}
-              {aiAns && (
+              {(aiMessages.length > 0 || aiLoading) && (
                 <Card className="p-4 space-y-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex flex-wrap items-center gap-2">
-                      <Badge variant="outline" className="text-[10px]">
-                        {aiAns.provider === "nvidia" ? "NVIDIA" : aiAns.provider === "deterministic" ? "Data summary" : "AI"}
-                      </Badge>
-                      {aiAns.model && <span className="text-[10px] text-muted-foreground">{aiAns.model}</span>}
-                      {aiAns.cached && <span className="text-[10px] text-muted-foreground">cached</span>}
+                      <Badge variant="outline" className="text-[10px]">Conversation</Badge>
+                      <span className="text-[10px] text-muted-foreground">
+                        {aiMessages.filter(m => m.role === "assistant").length} replies
+                      </span>
                     </div>
-                    {aiAns.sources && aiAns.sources.length > 0 && (
-                      <span className="text-[10px] text-muted-foreground">{aiAns.sources.length} sources</span>
+                    <Button variant="ghost" size="sm" onClick={resetAiConversation} disabled={aiLoading}>
+                      New conversation
+                    </Button>
+                  </div>
+                  <div className="max-h-[640px] space-y-4 overflow-y-auto pr-1">
+                    {aiMessages.map((m, i) => (
+                      m.role === "user" ? (
+                        <div key={i} className="flex justify-end">
+                          <div className="max-w-[85%] whitespace-pre-line rounded-2xl bg-[#0D7490] px-4 py-2 text-sm text-white">
+                            {m.content}
+                          </div>
+                        </div>
+                      ) : (
+                        <div key={i} className="space-y-2 rounded-2xl border border-border bg-muted/30 p-4">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <Badge variant="outline" className="text-[10px]">
+                              {m.provider === "nvidia" ? "NVIDIA" : m.provider === "deterministic" ? "Data summary" : "AI"}
+                            </Badge>
+                            {m.model && <span className="text-[10px] text-muted-foreground">{m.model}</span>}
+                            {m.cached && <span className="text-[10px] text-muted-foreground">cached</span>}
+                          </div>
+                          <p className="whitespace-pre-line text-sm leading-relaxed text-foreground">{m.content}</p>
+                          {m.sources && m.sources.length > 0 && (
+                            <div className="border-t border-border pt-2">
+                              <p className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">Sources</p>
+                              <ul className="space-y-1">
+                                {m.sources.slice(0, 8).map((s, si) => (
+                                  <li key={si} className="text-[11px] text-muted-foreground">
+                                    {s.label || s.field}
+                                    {s.source ? ` — ${s.source}` : ""}
+                                    {asOfLabel(s.asOf)}
+                                  </li>
+                                ))}
+                              </ul>
+                            </div>
+                          )}
+                          {m.missing && m.missing.length > 0 && (
+                            <div className="border-t border-border pt-2 text-[11px] text-muted-foreground">
+                              Not yet published for this fund: {m.missing.join(", ")}.
+                            </div>
+                          )}
+                          {m.disclaimer && (
+                            <div className="border-t border-border pt-2 text-[11px] text-amber-700">{m.disclaimer}</div>
+                          )}
+                        </div>
+                      )
+                    ))}
+                    {aiLoading && (
+                      <div className="flex items-center gap-2 rounded-lg border border-dashed border-border p-3 text-xs text-muted-foreground">
+                        <Loader2 className="size-4 animate-spin text-[#0D7490]" />
+                        Researching the fund, its scheme, peers and recent coverage… this can take up to 90 seconds.
+                      </div>
                     )}
                   </div>
-                  <div className="max-h-[640px] overflow-y-auto pr-1">
-                    <p className="whitespace-pre-line text-sm leading-relaxed text-foreground">{aiAns.answer}</p>
-                  </div>
-                  {aiAns.sources && aiAns.sources.length > 0 && (
-                    <div className="border-t border-border pt-2">
-                      <p className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">Sources</p>
-                      <ul className="space-y-1">
-                        {aiAns.sources.slice(0, 8).map((s, i) => (
-                          <li key={i} className="text-[11px] text-muted-foreground">
-                            {s.label || s.field}
-                            {s.source ? ` — ${s.source}` : ""}
-                            {asOfLabel(s.asOf)}
-                          </li>
-                        ))}
-                      </ul>
-                    </div>
-                  )}
-                  {aiAns.missing.length > 0 && (
-                    <div className="border-t border-border pt-2 text-[11px] text-muted-foreground">
-                      Not yet published for this fund: {aiAns.missing.join(", ")}.
-                    </div>
-                  )}
-                  <div className="border-t border-border pt-2 text-[11px] text-amber-700">{aiAns.disclaimer}</div>
                 </Card>
               )}
             </>
