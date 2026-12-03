@@ -72,6 +72,33 @@ const crypto = require('crypto');
 
 const USD_TO_KES_RATE = 130;
 
+// Dataset entitlement for production API keys. Anonymous requests and user
+// JWTs are left alone so the public website and signed-in app keep working;
+// sandbox keys can exercise every dataset for testing.
+const API_TIER_ORDER = { free: 0, starter: 1, pro: 2, premium: 2, enterprise: 3 };
+function requireApiKeyTier(minTier) {
+  return (req, res, next) => {
+    const auth = req.headers.authorization || '';
+    const token = auth.split(' ')[1];
+    if (!token || !token.startsWith('sk_')) return next();
+    return authenticateApiKey(req, res, () => {
+      if (req.apiKeyType === 'sandbox') return next();
+      const tier = normalizeTier(req.apiKeyUser && req.apiKeyUser.subscription_tier);
+      if ((API_TIER_ORDER[tier] ?? 0) < (API_TIER_ORDER[minTier] ?? 0)) {
+        const label = minTier.charAt(0).toUpperCase() + minTier.slice(1);
+        return res.status(403).json({
+          error: `This dataset requires the ${label} plan or higher.`,
+          code: 'PLAN_UPGRADE_REQUIRED',
+          required_plan: minTier,
+          current_tier: tier,
+          upgrade_url: 'https://stocksintels.com/developers/pricing',
+        });
+      }
+      next();
+    });
+  };
+}
+
 const uploadStorage = multer.diskStorage({
   destination: (_req, _file, cb) => cb(null, path.join(__dirname, 'uploads')),
   filename: (_req, file, cb) => {
@@ -5512,7 +5539,7 @@ app.get('/api/company/:symbol/financials', async (req, res) => {
 });
 
 // --- News Routes ---
-app.get('/api/news', async (req, res) => {
+app.get('/api/news', requireApiKeyTier('free'), async (req, res) => {
   try {
     const limit = parseInt(req.query.limit) || 50;
     const category = req.query.category || 'all';
@@ -5523,7 +5550,7 @@ app.get('/api/news', async (req, res) => {
   }
 });
 
-app.get('/api/news/summary', async (req, res) => {
+app.get('/api/news/summary', requireApiKeyTier('free'), async (req, res) => {
   try {
     const summary = await getNewsSummary();
     res.json(summary);
@@ -5532,7 +5559,7 @@ app.get('/api/news/summary', async (req, res) => {
   }
 });
 
-app.get('/api/news/kenyan', async (req, res) => {
+app.get('/api/news/kenyan', requireApiKeyTier('free'), async (req, res) => {
   try {
     res.json({ stocks: KENYAN_STOCKS });
   } catch (error) {
@@ -5540,7 +5567,7 @@ app.get('/api/news/kenyan', async (req, res) => {
   }
 });
 
-app.get('/api/news/hot', async (req, res) => {
+app.get('/api/news/hot', requireApiKeyTier('starter'), async (req, res) => {
   try {
     const limit = parseInt(req.query.limit) || 20;
     const news = await getAllNews(200);
@@ -5552,7 +5579,7 @@ app.get('/api/news/hot', async (req, res) => {
 });
 
 // Lazy excerpt fetcher (used by Yahoo Finance cards to avoid scraping on every load)
-app.get('/api/news/excerpt', async (req, res) => {
+app.get('/api/news/excerpt', requireApiKeyTier('free'), async (req, res) => {
   try {
     const url = req.query.url;
     if (!url || typeof url !== 'string' || !/^https?:\/\//.test(url)) {
@@ -5567,7 +5594,7 @@ app.get('/api/news/excerpt', async (req, res) => {
 });
 
 // Per-ticker aggregated news sentiment ({ SYMBOL: 'positive'|'negative'|'neutral' }).
-app.get('/api/news/sentiment', async (req, res) => {
+app.get('/api/news/sentiment', requireApiKeyTier('starter'), async (req, res) => {
   try {
     const sentiment = await getAggregatedSentiment();
     res.json(sentiment || {});
@@ -6806,7 +6833,7 @@ app.get('/api/financials/:symbol/dividends', async (req, res) => {
 });
 
 // --- Bond Routes ---
-app.get('/api/bonds', async (req, res) => {
+app.get('/api/bonds', requireApiKeyTier('starter'), async (req, res) => {
   try {
     const bonds = await getBonds(req.query.market || 'kenya');
     res.json(bonds);
@@ -6815,7 +6842,7 @@ app.get('/api/bonds', async (req, res) => {
   }
 });
 
-app.get('/api/bonds/summary', async (req, res) => {
+app.get('/api/bonds/summary', requireApiKeyTier('starter'), async (req, res) => {
   try {
     const summary = await getBondSummary();
     res.json(summary);
@@ -6824,7 +6851,7 @@ app.get('/api/bonds/summary', async (req, res) => {
   }
 });
 
-app.get('/api/bonds/:id', async (req, res) => {
+app.get('/api/bonds/:id', requireApiKeyTier('starter'), async (req, res) => {
   try {
     const bond = await getBondById(req.params.id);
     if (!bond) return res.status(404).json({ error: 'Bond not found' });
@@ -6834,7 +6861,7 @@ app.get('/api/bonds/:id', async (req, res) => {
   }
 });
 
-app.get('/api/bonds/:type/access', async (req, res) => {
+app.get('/api/bonds/:type/access', requireApiKeyTier('starter'), async (req, res) => {
   try {
     const market = req.query.market || 'kenya';
     const access = await getMarketAccess(req.params.type, market);
@@ -6845,7 +6872,7 @@ app.get('/api/bonds/:type/access', async (req, res) => {
 });
 
 // --- ETF Routes ---
-app.get('/api/etfs', async (req, res) => {
+app.get('/api/etfs', requireApiKeyTier('free'), async (req, res) => {
   try {
     const etfs = await getETFs(req.query.market || 'all');
     res.json(etfs);
@@ -6854,7 +6881,7 @@ app.get('/api/etfs', async (req, res) => {
   }
 });
 
-app.get('/api/etfs/summary', async (req, res) => {
+app.get('/api/etfs/summary', requireApiKeyTier('starter'), async (req, res) => {
   try {
     const summary = await getETFSummary();
     res.json(summary);
@@ -6863,7 +6890,7 @@ app.get('/api/etfs/summary', async (req, res) => {
   }
 });
 
-app.get('/api/etfs/:ticker', async (req, res) => {
+app.get('/api/etfs/:ticker', requireApiKeyTier('free'), async (req, res) => {
   try {
     const etf = await getETFByTicker(req.params.ticker.toUpperCase());
     if (!etf) return res.status(404).json({ error: 'ETF not found' });
@@ -9587,7 +9614,7 @@ async function _loadIpoHub() {
 }
 
 // IPO Calendar — everything, grouped-ready, sorted by date.
-app.get('/api/ipo/calendar', async (req, res) => {
+app.get('/api/ipo/calendar', requireApiKeyTier('starter'), async (req, res) => {
   try {
     const all = await _loadIpoHub();
     res.json({ ipos: all });
@@ -9595,7 +9622,7 @@ app.get('/api/ipo/calendar', async (req, res) => {
 });
 
 // IPO Lookup — find one company by ticker/name.
-app.get('/api/ipo/lookup', async (req, res) => {
+app.get('/api/ipo/lookup', requireApiKeyTier('starter'), async (req, res) => {
   try {
     const q = String(req.query.q || '').trim().toUpperCase();
     if (!q) return res.json({ matches: [] });
@@ -9609,7 +9636,7 @@ app.get('/api/ipo/lookup', async (req, res) => {
 });
 
 // IPO Statistics — aggregate counts and real since-IPO performance across the feed.
-app.get('/api/ipo/statistics', async (req, res) => {
+app.get('/api/ipo/statistics', requireApiKeyTier('starter'), async (req, res) => {
   try {
     const all = await _loadIpoHub();
     const byStatus = { upcoming: 0, listed: 0, filed: 0, current: 0, withdrawn: 0 };
@@ -9652,7 +9679,7 @@ app.get('/api/ipo/statistics', async (req, res) => {
 });
 
 // IPO News — filter the aggregated news feed for IPO/listing keywords.
-app.get('/api/ipo/news', async (req, res) => {
+app.get('/api/ipo/news', requireApiKeyTier('starter'), async (req, res) => {
   try {
     const newsService = require('./newsService');
     const all = await newsService.getAllNews(120);
@@ -9665,7 +9692,7 @@ app.get('/api/ipo/news', async (req, res) => {
 });
 
 // Recent IPOs — most recently listed first.
-app.get('/api/ipo/recent', async (req, res) => {
+app.get('/api/ipo/recent', requireApiKeyTier('starter'), async (req, res) => {
   try {
     const all = await _loadIpoHub();
     const requestedLimit = Number.parseInt(req.query.limit, 10);
@@ -9681,7 +9708,7 @@ app.get('/api/ipo/recent', async (req, res) => {
 
 // IPO Lockup Expiration Calendar — real SEC-derived data grouped into
 // This Week / Next Week / After Next Week / Recently Expired.
-app.get('/api/ipo/lockups', async (req, res) => {
+app.get('/api/ipo/lockups', requireApiKeyTier('starter'), async (req, res) => {
   try {
     const { getLockupCalendar } = require('./ipoSecService');
     const cal = await getLockupCalendar();
@@ -9690,7 +9717,7 @@ app.get('/api/ipo/lockups', async (req, res) => {
 });
 
 // Recent SEC IPO filings (424B4 final prospectuses + S-1 registrations).
-app.get('/api/ipo/filings', async (req, res) => {
+app.get('/api/ipo/filings', requireApiKeyTier('starter'), async (req, res) => {
   try {
     const { getRecentIpoFilings } = require('./ipoSecService');
     const { filings } = await getRecentIpoFilings();

@@ -337,8 +337,9 @@ export function ApiPricingPage() {
             </div>
           </div>
           <p className="mt-3 text-xs text-[#52647A]">
-            Managed funds data requires an API key and is available from the Starter plan. Enterprise plans can add
-            custom feeds, higher limits and dedicated infrastructure.
+            Dataset access is enforced for production API keys. Sandbox keys can test every dataset, and anonymous
+            website requests are unaffected. Enterprise plans can add custom feeds, higher limits and dedicated
+            infrastructure.
           </p>
         </section>
 
