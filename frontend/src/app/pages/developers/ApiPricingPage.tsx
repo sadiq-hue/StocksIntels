@@ -1,9 +1,11 @@
 import { useState } from "react";
 import { PublicBrandHeader, PublicBrandFooter } from "../../components/PublicBrandChrome";
-import { Link, useNavigate } from "react-router";
-import { ChevronRight, Check, X, Shield, Zap, Crown, ArrowRight, ExternalLink, Copy, Loader2 } from "lucide-react";
+import { Link, useNavigate, useSearchParams } from "react-router";
+import { ChevronRight, Check, X, Shield, Zap, Crown, ArrowRight, ExternalLink, Copy, Loader2, Building2, Send } from "lucide-react";
 import { Button } from "../../components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "../../components/ui/card";
+import { Input } from "../../components/ui/input";
+import { Label } from "../../components/ui/label";
 import { PLANS, planById } from "../../data/plans";
 import { useAuth } from "../../auth/AuthContext";
 import { authFetch } from "../../auth/tokenStore";
@@ -12,22 +14,34 @@ import { toast } from "sonner";
 const apiPricingTiers = PLANS.filter(p => p.id !== 'core' && p.id !== 'pro' && p.id !== 'premium')
   .map(p => ({
     tier: p.name,
-    requests: p.highlights.find(h => h.includes('requests/day'))?.replace(' requests/day', '') || p.monthlyPrice.toString(),
+    requests: p.customPricing
+      ? 'Custom'
+      : p.requestsPerDay
+        ? p.requestsPerDay.toLocaleString('en-US')
+        : '—',
     websocket: p.features.some(f => f.text.includes('WebSocket') && f.included),
     features: p.features.filter(f => f.included).map(f => f.text),
-    price: p.monthlyPrice === 0 ? 'Free' : `$${p.monthlyPrice}/month`,
+    price: p.customPricing ? 'Custom' : p.monthlyPrice === 0 ? 'Free' : `$${p.monthlyPrice}/month`,
     popular: p.popular,
     planId: p.id,
     limited: p.id === 'free',
+    custom: Boolean(p.customPricing),
   }));
 
 export function ApiPricingPage() {
   const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
   const { user } = useAuth();
   const [freeKey, setFreeKey] = useState<{ prefix: string; suffix: string; full_key: string } | null>(null);
   const [generatingFreeKey, setGeneratingFreeKey] = useState(false);
+  const [enterpriseOpen, setEnterpriseOpen] = useState(false);
+  const [sendingInquiry, setSendingInquiry] = useState(false);
+  const [inquiry, setInquiry] = useState({ name: "", email: "", company: "", message: "" });
 
   const API_BASE = import.meta.env.VITE_API_URL || "/api";
+  const renewalRequired = searchParams.get("expired") === "1"
+    || searchParams.get("renew") === "1"
+    || user?.subscription_status === "expired";
 
   const generateFreeKey = async () => {
     if (!user) {
@@ -62,26 +76,73 @@ export function ApiPricingPage() {
     }
   };
 
-  const handlePlanClick = (planName: string) => {
-    const plan = planById(planName);
+  const handlePlanClick = (planId: string) => {
+    const plan = planById(planId);
     if (!plan) return;
 
-    // Not authenticated -> create/sign in first, then return here to choose a tier
+    // Where the developer should end up after choosing this plan.
+    const destination = plan.customPricing || plan.id === "enterprise"
+      ? "/developers/pricing"
+      : plan.id === "free" || plan.monthlyPrice === 0
+        ? "/developers/api-keys"
+        : `/developers/checkout/${plan.id}`;
+
+    // Enterprise is priced individually — collect a sales inquiry instead of
+    // charging a fixed amount. Sales can be contacted without signing in.
+    if (plan.customPricing || plan.id === "enterprise") {
+      setInquiry({
+        name: user?.full_name || "",
+        email: user?.email || "",
+        company: "",
+        message: "We would like a custom Enterprise API plan (dedicated infrastructure, custom rate limits and SLA).",
+      });
+      setEnterpriseOpen(true);
+      return;
+    }
+    // Not authenticated -> create/sign in first, then land on the chosen step.
     if (!user) {
-      navigate("/developers/login?redirect=/developers/pricing");
+      navigate(`/developers/login?redirect=${encodeURIComponent(destination)}`);
       return;
     }
-    // Free tier: go to API key management, which issues a free production key
-    if (plan.id === 'free' || plan.monthlyPrice === 0) {
-      navigate("/developers/api-keys");
+    // Free tier: issue a free production key (1,000 requests/day)
+    if (plan.id === "free" || plan.monthlyPrice === 0) {
+      void generateFreeKey();
       return;
     }
-    if (plan.id === 'enterprise') {
-      navigate("/developers");
+    // Starter and Pro use the developer-portal checkout so the amount charged
+    // always matches the developer plan (not the app's same-named plan).
+    navigate(destination);
+  };
+
+  const submitEnterpriseInquiry = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!inquiry.name.trim() || !inquiry.email.trim() || inquiry.message.trim().length < 10) {
+      toast.error("Please provide your name, email and a short message.");
       return;
     }
-    // Starter and Pro go to subscription page for payment
-    navigate(`/subscribe/${plan.id}`);
+    setSendingInquiry(true);
+    try {
+      const res = await fetch(`${API_BASE}/contact`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: inquiry.name,
+          email: inquiry.email,
+          subject: "Enterprise API Plan Inquiry",
+          message: `${inquiry.message}${inquiry.company ? `\n\nCompany: ${inquiry.company}` : ""}`,
+        }),
+      });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        throw new Error(data.error || "Failed to send inquiry");
+      }
+      toast.success("Inquiry sent — our team will contact you about Enterprise pricing.");
+      setEnterpriseOpen(false);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Failed to send inquiry");
+    } finally {
+      setSendingInquiry(false);
+    }
   };
 
   return (
@@ -105,8 +166,31 @@ export function ApiPricingPage() {
           </div>
         </section>
 
+        {renewalRequired && (
+          <section className="mx-auto max-w-[1440px] px-5 pt-10 sm:px-8 lg:px-12">
+            <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 rounded-xl border border-amber-300 bg-amber-50 px-5 py-4">
+              <div className="flex items-start gap-3">
+                <Shield className="size-5 text-amber-600 mt-0.5 shrink-0" />
+                <div>
+                  <p className="font-semibold text-amber-900">Your API subscription has ended</p>
+                  <p className="text-sm text-amber-800">
+                    Production requests are paused until you renew. Choose a plan below to reactivate access immediately.
+                  </p>
+                </div>
+              </div>
+              <Button
+                size="sm"
+                className="shrink-0"
+                onClick={() => document.getElementById("plans")?.scrollIntoView({ behavior: "smooth", block: "start" })}
+              >
+                Choose a plan
+              </Button>
+            </div>
+          </section>
+        )}
+
         {/* Pricing Table */}
-        <section className="mx-auto max-w-[1440px] px-5 py-16 sm:px-8 lg:px-12">
+        <section id="plans" className="mx-auto max-w-[1440px] px-5 py-16 sm:px-8 lg:px-12 scroll-mt-24">
           <div className="overflow-x-auto">
             <table className="w-full text-sm text-left">
               <thead>
@@ -163,7 +247,7 @@ export function ApiPricingPage() {
                 <CardHeader>
                   <CardTitle className="text-[#102B50]">{tier.tier}</CardTitle>
                   <div className="mt-2 text-3xl font-bold text-[#0D7490]">{tier.price}</div>
-                  <p className="text-sm text-[#52647A]">{tier.requests} requests/day</p>
+                  <p className="text-sm text-[#52647A]">{tier.custom ? "Custom rate limits" : `${tier.requests} requests/day`}</p>
                 </CardHeader>
                 <CardContent>
                   <ul className="space-y-2">
@@ -175,13 +259,13 @@ export function ApiPricingPage() {
                     ))}
                   </ul>
                   <Button 
-                    onClick={() => handlePlanClick(tier.tier)}
+                    onClick={() => handlePlanClick(tier.planId)}
                     className="mt-6 w-full"
                     variant={tier.popular ? "default" : "outline"}
                     size="lg"
                     disabled={tier.limited && generatingFreeKey}
                   >
-                    {tier.price === "Custom" ? (
+                    {tier.custom ? (
                       <>Contact Sales <ArrowRight className="ml-2 w-4 h-4" /></>
                     ) : tier.limited && generatingFreeKey ? (
                       <>Generating... <Loader2 className="ml-2 w-4 h-4 animate-spin" /></>
@@ -243,7 +327,7 @@ export function ApiPricingPage() {
             Choose your tier and start integrating StocksIntels Financial Intelligence API today.
           </p>
           <div className="mt-8 flex justify-center gap-4">
-            <Button onClick={() => handlePlanClick("Starter")} size="lg">
+            <Button onClick={() => handlePlanClick("starter")} size="lg">
               Start Starter <ArrowRight className="ml-2 w-4 h-4" />
             </Button>
             <Button asChild variant="outline" size="lg">
@@ -252,6 +336,66 @@ export function ApiPricingPage() {
           </div>
         </section>
       </main>
+
+      {/* Enterprise inquiry modal */}
+      {enterpriseOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
+          <Card className="w-full max-w-lg">
+            <CardHeader className="flex flex-row items-start justify-between gap-4">
+              <div>
+                <CardTitle className="flex items-center gap-2 text-[#102B50]">
+                  <Building2 className="size-5 text-[#0D7490]" />
+                  Enterprise API plan
+                </CardTitle>
+                <p className="mt-1 text-sm text-[#52647A]">
+                  Custom pricing, dedicated infrastructure and a tailored SLA. Tell us what you need and our team will respond.
+                </p>
+              </div>
+              <Button variant="ghost" size="sm" onClick={() => setEnterpriseOpen(false)} aria-label="Close">
+                <X className="size-4" />
+              </Button>
+            </CardHeader>
+            <CardContent>
+              <form onSubmit={submitEnterpriseInquiry} className="space-y-4">
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <div>
+                    <Label htmlFor="ent-name" className="mb-1 block text-sm text-[#52647A]">Full name</Label>
+                    <Input id="ent-name" value={inquiry.name} onChange={(e) => setInquiry(v => ({ ...v, name: e.target.value }))} required />
+                  </div>
+                  <div>
+                    <Label htmlFor="ent-email" className="mb-1 block text-sm text-[#52647A]">Work email</Label>
+                    <Input id="ent-email" type="email" value={inquiry.email} onChange={(e) => setInquiry(v => ({ ...v, email: e.target.value }))} required />
+                  </div>
+                </div>
+                <div>
+                  <Label htmlFor="ent-company" className="mb-1 block text-sm text-[#52647A]">Company (optional)</Label>
+                  <Input id="ent-company" value={inquiry.company} onChange={(e) => setInquiry(v => ({ ...v, company: e.target.value }))} />
+                </div>
+                <div>
+                  <Label htmlFor="ent-message" className="mb-1 block text-sm text-[#52647A]">What do you need?</Label>
+                  <textarea
+                    id="ent-message"
+                    className="min-h-[110px] w-full rounded-lg border border-[#DCE5F0] bg-white px-3 py-2 text-sm text-[#102B50] outline-none focus:ring-2 focus:ring-[#0D7490]"
+                    value={inquiry.message}
+                    onChange={(e) => setInquiry(v => ({ ...v, message: e.target.value }))}
+                    required
+                  />
+                </div>
+                <div className="flex gap-3">
+                  <Button type="button" variant="outline" className="flex-1" onClick={() => setEnterpriseOpen(false)}>
+                    Cancel
+                  </Button>
+                  <Button type="submit" className="flex-1 gap-2" disabled={sendingInquiry}>
+                    {sendingInquiry ? <Loader2 className="size-4 animate-spin" /> : <Send className="size-4" />}
+                    {sendingInquiry ? "Sending..." : "Send inquiry"}
+                  </Button>
+                </div>
+              </form>
+            </CardContent>
+          </Card>
+        </div>
+      )}
+
       <PublicBrandFooter />
     </div>
   );

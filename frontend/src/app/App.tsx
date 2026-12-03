@@ -66,6 +66,7 @@ const PlaygroundPage = React.lazy(() => import("./pages/developers/PlaygroundPag
 const AuthGuidePage = React.lazy(() => import("./pages/developers/AuthGuidePage").then(m => ({ default: m.AuthGuidePage })));
 const ApiPricingPage = React.lazy(() => import("./pages/developers/ApiPricingPage").then(m => ({ default: m.ApiPricingPage })));
 const ApiKeysPage = React.lazy(() => import("./pages/developers/ApiKeysPage").then(m => ({ default: m.ApiKeysPage })));
+const DeveloperCheckoutPage = React.lazy(() => import("./pages/developers/DeveloperCheckoutPage").then(m => ({ default: m.DeveloperCheckoutPage })));
 const DeveloperLoginPage = React.lazy(() => import("./pages/developers/DeveloperLoginPage").then(m => ({ default: m.DeveloperLoginPage })));
 const InsiderPage = React.lazy(() => import("./pages/InsiderPage").then(m => ({ default: m.InsiderPage })));
 // const DerivativesPage = React.lazy(() => import("./pages/DerivativesPage").then(m => ({ default: m.DerivativesPage }))); // Derivatives page disabled
@@ -200,6 +201,11 @@ const router = createBrowserRouter([
   {
     path: "/developers/pricing",
     element: <ApiPricingPage />,
+    errorElement: <NotFoundPage />,
+  },
+  {
+    path: "/developers/checkout/:planId",
+    element: <DeveloperCheckoutPage />,
     errorElement: <NotFoundPage />,
   },
   {

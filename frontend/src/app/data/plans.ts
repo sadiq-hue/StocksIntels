@@ -21,6 +21,10 @@ export interface Plan {
   monthlyPrice: number;
   yearlyPrice: number;
   popular: boolean;
+  /** Daily API request allowance (developer plans). Omit for custom pricing. */
+  requestsPerDay?: number;
+  /** True when pricing is agreed individually (Enterprise). */
+  customPricing?: boolean;
   /** Short included-only bullets for the landing page and checkout summary. */
   highlights: string[];
   /** Full checklist for the pricing cards; excluded rows render with a cross. */
@@ -121,6 +125,7 @@ export const PLANS: Plan[] = [
     monthlyPrice: 0,
     yearlyPrice: 0,
     popular: false,
+    requestsPerDay: 1000,
     highlights: [
       "REST API access",
       "End-of-day market data",
@@ -145,6 +150,7 @@ export const PLANS: Plan[] = [
     monthlyPrice: 29.94,
     yearlyPrice: 299,
     popular: false,
+    requestsPerDay: 10000,
     highlights: [
       "REST API access",
       "Real-time market quotes",
@@ -169,6 +175,7 @@ export const PLANS: Plan[] = [
     monthlyPrice: 49.83,
     yearlyPrice: 499,
     popular: true,
+    requestsPerDay: 100000,
     highlights: [
       "Real-time data, recommended positions, webhooks, WebSocket streaming",
     ],
@@ -190,6 +197,7 @@ export const PLANS: Plan[] = [
     monthlyPrice: 0, // Custom pricing
     yearlyPrice: 0,
     popular: false,
+    customPricing: true,
     highlights: [
       "Dedicated infrastructure, SLA, tailored data access",
     ],

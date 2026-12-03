@@ -65,7 +65,7 @@ const path = require('path');
 const helmet = require('helmet');
 const { JSDOM } = require('jsdom');
 const createDOMPurify = require('dompurify');
-const { authenticateToken, requireAdmin, requireSuperAdmin, requireOwnership, authenticateApiKey, authenticateTokenOrApiKey, optionalTokenOrApiKey, generateToken, generateRefreshToken, setRefreshCookie, clearRefreshCookie, revokeRefreshTokenByHash } = require('./auth');
+const { authenticateToken, requireAdmin, requireSuperAdmin, requireOwnership, authenticateApiKey, authenticateTokenOrApiKey, optionalTokenOrApiKey, generateToken, generateRefreshToken, setRefreshCookie, clearRefreshCookie, revokeRefreshTokenByHash, getApiRateLimit, normalizeTier, TIER_DAILY_LIMITS } = require('./auth');
 const jwt = require('jsonwebtoken');
 const multer = require('multer');
 const crypto = require('crypto');
@@ -8290,6 +8290,56 @@ app.put('/api/users/:id', async (req, res) => {
 });
 
 
+// --- Developer subscription helpers ---
+const DEVELOPER_PLAN_LABELS = {
+  free: 'Free',
+  core: 'Free',
+  starter: 'Starter',
+  pro: 'Pro',
+  'api-pro': 'Pro',
+  premium: 'Pro',
+  enterprise: 'Enterprise',
+};
+
+async function getDeveloperSubscription(userId) {
+  const result = await pool.query(
+    `SELECT subscription_tier, subscription_status, subscription_start_date,
+            subscription_end_date, trial_start_date
+     FROM users WHERE id = $1`,
+    [userId]
+  );
+  if (result.rows.length === 0) return null;
+  const row = result.rows[0];
+  const tier = normalizeTier(row.subscription_tier);
+  const status = String(row.subscription_status || (tier === 'free' ? 'free' : 'inactive')).toLowerCase();
+  const endDate = row.subscription_end_date ? new Date(row.subscription_end_date) : null;
+  const endMs = endDate && Number.isFinite(endDate.getTime()) ? endDate.getTime() : null;
+  const isPaidTier = ['starter', 'pro', 'premium', 'enterprise'].includes(tier);
+  // The hourly expiry cron downgrades lapsed users to the free tier and marks
+  // subscription_status='expired'. Keep surfacing that so the portal can prompt
+  // for renewal even though free-tier access continues.
+  const expired = status === 'expired' || status === 'cancelled' || (isPaidTier && endMs !== null && endMs < Date.now());
+  const active = !expired && (tier === 'free' || status === 'active');
+  const limit = TIER_DAILY_LIMITS[tier];
+  const usage = getApiRateLimit(userId, tier);
+  return {
+    tier,
+    plan: DEVELOPER_PLAN_LABELS[tier] || tier,
+    status: expired ? 'expired' : status,
+    active,
+    expired,
+    startDate: row.subscription_start_date,
+    endDate: row.subscription_end_date,
+    requestsPerDay: limit === Infinity ? 'custom' : limit,
+    usage: {
+      used: usage.used,
+      remaining: usage.remaining === Infinity ? 'unlimited' : usage.remaining,
+      resetAt: usage.resetAt,
+    },
+    renewUrl: 'https://stocksintels.com/developers/pricing?expired=1',
+  };
+}
+
 // --- Helper: generate a production API key for a user (called after successful payment) ---
 async function generateProductionApiKeyForUser(userId) {
   const crypto = require('crypto');
@@ -8309,6 +8359,103 @@ async function generateProductionApiKeyForUser(userId) {
 }
 
 // --- API Keys Management ---
+// Billing snapshot for the developer portal (plan, renewal date, daily usage).
+app.get('/api/developer/subscription', authenticateToken, async (req, res) => {
+  try {
+    const subscription = await getDeveloperSubscription(req.user.id);
+    if (!subscription) return res.status(404).json({ error: 'User not found' });
+    res.json({ subscription });
+  } catch (error) {
+    console.error('Error fetching developer subscription:', error.message);
+    res.status(500).json({ error: 'Failed to fetch subscription' });
+  }
+});
+
+// Server-priced developer checkout: the amount is computed here (never trusted
+// from the client) and the payment is bound to the authenticated user.
+const DEVELOPER_PLAN_CATALOG = {
+  starter: { name: 'Starter', monthlyUsd: 29.94, yearlyUsd: 299 },
+  'api-pro': { name: 'Pro', monthlyUsd: 49.83, yearlyUsd: 499 },
+};
+
+app.post('/api/developer/checkout', authenticateToken, async (req, res) => {
+  try {
+    const { planId, period, provider, phoneNumber } = req.body || {};
+    const planKey = String(planId || '').toLowerCase();
+    const plan = DEVELOPER_PLAN_CATALOG[planKey];
+    if (!plan) return res.status(400).json({ error: 'Unknown developer plan', code: 'INVALID_PLAN' });
+    const yearly = period === 'yearly';
+    const usd = yearly ? plan.yearlyUsd : plan.monthlyUsd;
+    const months = yearly ? 12 : 1;
+    const userId = req.user.id;
+    const userRow = await pool.query('SELECT full_name, email FROM users WHERE id = $1', [userId]);
+    const { full_name: name, email } = userRow.rows[0] || {};
+
+    if (provider === 'mpesa') {
+      if (!phoneNumber) return res.status(400).json({ error: 'Phone number required' });
+      const cleaned = String(phoneNumber).replace(/\D/g, '');
+      const formatted = cleaned.startsWith('0')
+        ? '254' + cleaned.slice(1)
+        : cleaned.startsWith('254')
+          ? cleaned
+          : '254' + cleaned;
+      if (!/^254(7\d{8}|1\d{8,9})$/.test(formatted)) {
+        return res.status(400).json({ error: 'Invalid Kenyan phone number. Use 07XX XXX XXX, 01XX XXX XXX, or 254XXX XXX XXX.' });
+      }
+      const kesAmount = Math.round(usd * USD_TO_KES_RATE);
+      const result = await payheroService.sendStkPush({
+        amount: kesAmount,
+        phoneNumber: formatted,
+        customerName: name || 'StocksIntels Developer',
+      });
+      await pool.query(
+        `INSERT INTO payment_transactions (user_id, amount, currency, provider, phone_number, external_reference, payhero_reference, status, plan_name, duration_months)
+         VALUES ($1, $2, 'KES', 'm-pesa', $3, $4, $5, $6, $7, $8)`,
+        [userId, kesAmount, formatted, result.externalReference, result.reference, String(result.status || 'pending').toLowerCase(), plan.name, months]
+      );
+      return res.json({
+        success: true,
+        provider: 'mpesa',
+        reference: result.reference,
+        externalReference: result.externalReference,
+        amountUsd: usd,
+        amountKes: kesAmount,
+      });
+    }
+
+    if (provider === 'bachs') {
+      if (!bachsService.isConfigured()) {
+        return res.status(503).json({ error: 'Card checkout is temporarily unavailable. Try M-Pesa.' });
+      }
+      const reference = `DEV-${Date.now()}-${String(Math.random()).slice(2, 8)}`;
+      const result = await bachsService.createCheckout({
+        amount: usd,
+        currency: 'USD',
+        reference,
+        plan: plan.name,
+        durationMonths: months,
+        userId,
+        email,
+        name,
+        successPath: `/developers/api-keys?checkout=success&plan=${encodeURIComponent(planKey)}`,
+        cancelPath: `/developers/checkout/${encodeURIComponent(planKey)}`,
+      });
+      await pool.query(
+        `INSERT INTO payment_transactions (user_id, amount, currency, provider, external_reference, status, plan_name, duration_months, callback_data)
+         VALUES ($1, $2, 'USD', 'bachs', $3, 'pending', $4, $5, $6)
+         ON CONFLICT (external_reference) DO NOTHING`,
+        [userId, usd, reference, plan.name, months, JSON.stringify({ checkout_id: result.checkoutId })]
+      );
+      return res.json({ success: true, provider: 'bachs', checkoutUrl: result.checkoutUrl, reference, amountUsd: usd });
+    }
+
+    return res.status(400).json({ error: 'Unsupported payment provider', code: 'INVALID_PROVIDER' });
+  } catch (error) {
+    console.error('[DEV CHECKOUT] error:', error.response?.status, error.message);
+    res.status(500).json({ error: 'Failed to start checkout. Please try again.' });
+  }
+});
+
 app.get('/api/users/:id/api-keys', authenticateToken, async (req, res) => {
   try {
     const { id } = req.params;
@@ -8328,7 +8475,8 @@ app.get('/api/users/:id/api-keys', authenticateToken, async (req, res) => {
       created_at: row.created_at,
       last_used: row.last_used_at,
     }));
-    res.json({ keys });
+    const subscription = await getDeveloperSubscription(req.user.id);
+    res.json({ keys, subscription });
   } catch (error) {
     console.error('Error fetching API keys:', error.message);
     res.status(500).json({ error: 'Failed to fetch API keys' });
@@ -8344,6 +8492,16 @@ app.post('/api/users/:id/api-keys', authenticateToken, async (req, res) => {
     }
     if (!['production', 'sandbox'].includes(type)) {
       return res.status(400).json({ error: 'Invalid key type. Must be production or sandbox' });
+    }
+    if (type === 'production') {
+      const subscription = await getDeveloperSubscription(id);
+      if (subscription?.expired) {
+        return res.status(403).json({
+          error: 'Your subscription has ended. Renew your plan to generate production API keys.',
+          code: 'SUBSCRIPTION_EXPIRED',
+          renew_url: 'https://stocksintels.com/developers/pricing?expired=1',
+        });
+      }
     }
 
     const crypto = require('crypto');
@@ -13389,7 +13547,7 @@ async function activateBachsTransaction(reference, callbackData) {
 
 app.post('/api/payments/bachs', async (req, res) => {
   try {
-    const { amount, currency = 'USD', plan, userId, durationMonths, email, name, customerEmail, customerName } = req.body;
+    const { amount, currency = 'USD', plan, userId, durationMonths, email, name, customerEmail, customerName, returnPath, cancelPath } = req.body;
     if (!amount) return res.status(400).json({ error: 'Amount is required' });
     if (!bachsService.isConfigured()) return res.status(503).json({ error: 'Bachs is not configured' });
 
@@ -13406,6 +13564,8 @@ app.post('/api/payments/bachs', async (req, res) => {
       userId: userId || null,
       email: email || customerEmail,
       name: name || customerName,
+      successPath: returnPath,
+      cancelPath,
     });
 
     await pool.query(

@@ -36,17 +36,29 @@ function planSlug(plan) {
   return encodeURIComponent(String(plan || 'pro').trim().toLowerCase().split(/\s+/)[0]);
 }
 
-async function createCheckout({ amount, currency = 'USD', reference, plan, durationMonths = 1, userId = null, email, name }) {
+// Only allow same-site absolute paths for post-checkout redirects. Reject
+// protocol-relative or absolute URLs so a caller cannot turn checkout into an
+// open redirect.
+function safeReturnPath(path, fallback) {
+  const p = typeof path === 'string' ? path.trim() : '';
+  if (!p.startsWith('/') || p.startsWith('//') || p.includes('://')) return fallback;
+  return p;
+}
+
+async function createCheckout({ amount, currency = 'USD', reference, plan, durationMonths = 1, userId = null, email, name, successPath, cancelPath }) {
   if (!isConfigured()) throw new Error('Bachs is not configured (BACHS_API_KEY missing)');
   const months = parseInt(durationMonths, 10) || 1;
   const period = months >= 12 ? 'yearly' : 'monthly';
   const slug = planSlug(plan);
+  const successBase = safeReturnPath(successPath, `/subscribe/${slug}`);
+  const cancelBase = safeReturnPath(cancelPath, `/subscribe/${slug}`);
+  const appendQuery = (base, query) => `${FRONTEND_URL}${base}${base.includes('?') ? '&' : '?'}${query}`;
 
   const payload = {
     pricing: { currency, amount: Number(amount).toFixed(2) },
     reference: String(reference).slice(0, 128),
-    success_url: `${FRONTEND_URL}/subscribe/${slug}?period=${period}&bachs=success&ref=${encodeURIComponent(String(reference))}`,
-    cancel_url: `${FRONTEND_URL}/subscribe/${slug}?period=${period}&bachs=cancelled`,
+    success_url: appendQuery(successBase, `period=${period}&bachs=success&ref=${encodeURIComponent(String(reference))}`),
+    cancel_url: appendQuery(cancelBase, `period=${period}&bachs=cancelled`),
     expires_in_minutes: 60,
     metadata: {
       user_id: userId != null ? String(userId) : '',

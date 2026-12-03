@@ -129,28 +129,69 @@ function requireOwnership(req, res, next) {
   next();
 }
 
-// API key rate limiter: per-user daily request limits by subscription tier
+// API key rate limiter: per-user daily request limits by subscription tier.
+// Sandbox keys are not rate limited (the developer portal advertises this).
 const apiRateLimitMap = new Map(); // key: userId, value: { count, resetDate, tier }
 
 const TIER_DAILY_LIMITS = {
   free: 1000,
+  core: 1000,
   starter: 10000,
   pro: 100000,
-  enterprise: Infinity,
-  core: 1000,
   premium: 100000,
+  enterprise: Infinity,
 };
 
+function normalizeTier(tier) {
+  const t = String(tier || 'free').toLowerCase();
+  if (t === 'api-pro') return 'pro';
+  return Object.prototype.hasOwnProperty.call(TIER_DAILY_LIMITS, t) ? t : 'free';
+}
+
+function nextResetAt(now = new Date()) {
+  const reset = new Date(now);
+  reset.setHours(24, 0, 0, 0);
+  return reset;
+}
+
+// Read-only snapshot used by the developer portal billing card.
 function getApiRateLimit(userId, tier) {
   const now = new Date();
   const today = now.toDateString();
+  const tierKey = normalizeTier(tier);
+  const limit = TIER_DAILY_LIMITS[tierKey];
   const entry = apiRateLimitMap.get(userId);
-  const limit = TIER_DAILY_LIMITS[tier] || TIER_DAILY_LIMITS.free;
-  if (!entry || entry.resetDate !== today || entry.tier !== tier) {
-    apiRateLimitMap.set(userId, { count: 0, resetDate: today, tier });
-    return { count: 0, allowed: true, limit };
+  if (!entry || entry.resetDate !== today || entry.tier !== tierKey) {
+    apiRateLimitMap.set(userId, { count: 0, resetDate: today, tier: tierKey });
+    return { count: 0, used: 0, allowed: true, limit, remaining: limit, resetAt: nextResetAt(now), tier: tierKey };
   }
-  return { count: entry.count, allowed: entry.count < limit, limit };
+  entry.tier = tierKey;
+  return {
+    count: entry.count,
+    used: entry.count,
+    allowed: entry.count < limit,
+    limit,
+    remaining: limit === Infinity ? Infinity : Math.max(0, limit - entry.count),
+    resetAt: nextResetAt(now),
+    tier: tierKey,
+  };
+}
+
+// Increment the daily counter (production keys only).
+function consumeApiRateLimit(userId, tier) {
+  const info = getApiRateLimit(userId, tier);
+  if (!info.allowed) return info;
+  const entry = apiRateLimitMap.get(userId);
+  if (entry) entry.count += 1;
+  const used = info.used + 1;
+  return {
+    ...info,
+    count: used,
+    used,
+    // This request is within the allowance; the next one re-checks the limit.
+    allowed: true,
+    remaining: info.limit === Infinity ? Infinity : Math.max(0, info.limit - used),
+  };
 }
 
 async function authenticateApiKey(req, res, next) {
@@ -166,7 +207,9 @@ async function authenticateApiKey(req, res, next) {
   try {
     const keyHash = crypto.createHash('sha256').update(apiKey).digest('hex');
     const result = await pool.query(
-      `SELECT ak.id, ak.user_id, ak.key_type, ak.key_prefix, ak.key_suffix, u.id as owner_id, u.full_name, u.email, u.subscription_tier
+      `SELECT ak.id, ak.user_id, ak.key_type, ak.key_prefix, ak.key_suffix,
+              u.id as owner_id, u.full_name, u.email,
+              u.subscription_tier, u.subscription_status, u.subscription_end_date
        FROM api_keys ak
        JOIN users u ON u.id = ak.user_id
        WHERE ak.key_hash = $1`,
@@ -176,22 +219,51 @@ async function authenticateApiKey(req, res, next) {
       return res.status(401).json({ error: 'Invalid API key.', code: 'INVALID_API_KEY' });
     }
     const key = result.rows[0];
-    req.apiKey = apiKey;
-    req.apiKeyUser = { id: key.owner_id, full_name: key.full_name, email: key.email, subscription_tier: key.subscription_tier };
-    req.apiKeyType = key.key_type;
+    const tier = normalizeTier(key.subscription_tier);
+    const status = String(key.subscription_status || '').toLowerCase();
+    const endDate = key.subscription_end_date ? new Date(key.subscription_end_date) : null;
+    const isPaidTier = ['starter', 'pro', 'premium', 'enterprise'].includes(tier);
+    const lapsed =
+      status === 'expired' ||
+      status === 'cancelled' ||
+      (isPaidTier && endDate && Number.isFinite(endDate.getTime()) && endDate.getTime() < Date.now());
 
-    // Enforce per-tier daily rate limit on all API keys
-    const tier = key.subscription_tier || 'free';
-    const limit = getApiRateLimit(key.owner_id, tier);
-    if (!limit.allowed) {
-      return res.status(429).json({
-        error: `Free tier rate limit exceeded (${limit.limit} requests/day). Upgrade to Starter or Pro.`,
-        code: 'FREE_TIER_RATE_LIMIT',
-        limit: limit.limit,
-        used: limit.count,
+    req.apiKey = apiKey;
+    req.apiKeyUser = { id: key.owner_id, full_name: key.full_name, email: key.email, subscription_tier: tier, subscription_status: status };
+    req.apiKeyType = key.key_type;
+    res.setHeader('X-API-Tier', tier);
+
+    // A lapsed paid subscription must be renewed before production usage resumes.
+    // Sandbox keys stay usable so integrations can keep testing.
+    if (lapsed && key.key_type !== 'sandbox') {
+      res.setHeader('X-Subscription-Status', 'expired');
+      return res.status(403).json({
+        error: 'Your subscription has ended. Renew your plan to keep using the production API.',
+        code: 'SUBSCRIPTION_EXPIRED',
+        subscription_tier: tier,
+        subscription_status: status,
+        renew_url: 'https://stocksintels.com/developers/pricing?expired=1',
       });
     }
-    limit.count++;
+
+    // Enforce per-tier daily rate limit on production API keys. Sandbox keys are
+    // unlimited (they only hit the sandbox environment).
+    if (key.key_type !== 'sandbox') {
+      const limit = consumeApiRateLimit(key.owner_id, tier);
+      res.setHeader('X-RateLimit-Limit', limit.limit === Infinity ? 'unlimited' : String(limit.limit));
+      res.setHeader('X-RateLimit-Remaining', limit.remaining === Infinity ? 'unlimited' : String(limit.remaining));
+      res.setHeader('X-RateLimit-Reset', limit.resetAt.toISOString());
+      if (!limit.allowed) {
+        return res.status(429).json({
+          error: `${tier === 'free' ? 'Free' : tier.charAt(0).toUpperCase() + tier.slice(1)} tier rate limit exceeded (${limit.limit} requests/day). ${tier === 'free' ? 'Upgrade to Starter or Pro.' : 'Contact support to raise your limit.'}`,
+          code: tier === 'free' ? 'FREE_TIER_RATE_LIMIT' : 'TIER_RATE_LIMIT',
+          tier,
+          limit: limit.limit,
+          used: limit.used,
+          renew_url: 'https://stocksintels.com/developers/pricing',
+        });
+      }
+    }
 
     next();
   } catch (err) {
@@ -227,6 +299,9 @@ module.exports = {
   authenticateApiKey,
   authenticateTokenOrApiKey,
   optionalTokenOrApiKey,
+  getApiRateLimit,
+  normalizeTier,
+  TIER_DAILY_LIMITS,
   generateToken,
   generateRefreshToken,
   verifyRefreshToken,
