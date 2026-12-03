@@ -6,7 +6,7 @@ import { Button } from "../../components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "../../components/ui/card";
 import { Input } from "../../components/ui/input";
 import { Label } from "../../components/ui/label";
-import { PLANS, planById } from "../../data/plans";
+import { PLANS, planById, API_DATA_COVERAGE, type CoverageCell } from "../../data/plans";
 import { useAuth } from "../../auth/AuthContext";
 import { authFetch } from "../../auth/tokenStore";
 import { toast } from "sonner";
@@ -27,6 +27,26 @@ const apiPricingTiers = PLANS.filter(p => p.id !== 'core' && p.id !== 'pro' && p
     limited: p.id === 'free',
     custom: Boolean(p.customPricing),
   }));
+
+function CoverageBadge({ cell }: { cell: CoverageCell }) {
+  if (cell.level === "none") {
+    return (
+      <span className="inline-flex items-center gap-1.5 text-xs text-[#94A3B8]">
+        <X className="size-3.5 shrink-0" /> Not included
+      </span>
+    );
+  }
+  const partial = cell.level === "partial";
+  return (
+    <span className={`inline-flex items-start gap-1.5 text-xs leading-snug ${partial ? "text-amber-700" : "text-green-700"}`}>
+      <Check className="mt-0.5 size-3.5 shrink-0" />
+      <span>
+        {partial && <span className="mr-1 font-medium">Partial:</span>}
+        {cell.note}
+      </span>
+    </span>
+  );
+}
 
 export function ApiPricingPage() {
   const navigate = useNavigate();
@@ -277,6 +297,49 @@ export function ApiPricingPage() {
               </Card>
             ))}
           </div>
+        </section>
+
+        {/* Dataset coverage */}
+        <section className="mx-auto max-w-[1440px] px-5 pb-16 sm:px-8 lg:px-12">
+          <div className="overflow-hidden rounded-2xl border border-[#DCE5F0]">
+            <div className="border-b border-[#DCE5F0] bg-[#F5F8FC] px-5 py-4">
+              <h2 className="text-xl font-bold text-[#102B50]">API data coverage</h2>
+              <p className="mt-1 text-sm text-[#52647A]">
+                Which market datasets each plan includes. All paid plans include the full REST API.
+              </p>
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full min-w-[760px] text-left">
+                <thead>
+                  <tr className="border-b border-[#DCE5F0] text-sm">
+                    <th className="px-5 py-3 font-semibold text-[#102B50]">Dataset</th>
+                    <th className="px-5 py-3 font-semibold text-[#102B50]">Free</th>
+                    <th className="px-5 py-3 font-semibold text-[#102B50]">Starter</th>
+                    <th className="px-5 py-3 font-semibold text-[#102B50]">Pro</th>
+                    <th className="px-5 py-3 font-semibold text-[#102B50]">Enterprise</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {API_DATA_COVERAGE.map((row) => (
+                    <tr key={row.category} className="border-b border-[#DCE5F0]/60 last:border-0">
+                      <td className="px-5 py-4">
+                        <p className="text-sm font-medium text-[#102B50]">{row.category}</p>
+                        <p className="mt-0.5 text-xs text-[#52647A]">{row.description}</p>
+                      </td>
+                      <td className="px-5 py-4 align-top"><CoverageBadge cell={row.free} /></td>
+                      <td className="px-5 py-4 align-top"><CoverageBadge cell={row.starter} /></td>
+                      <td className="px-5 py-4 align-top"><CoverageBadge cell={row.pro} /></td>
+                      <td className="px-5 py-4 align-top"><CoverageBadge cell={row.enterprise} /></td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+          <p className="mt-3 text-xs text-[#52647A]">
+            Managed funds data requires an API key and is available from the Starter plan. Enterprise plans can add
+            custom feeds, higher limits and dedicated infrastructure.
+          </p>
         </section>
 
         {/* Free Key Generated */}

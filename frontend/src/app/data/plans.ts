@@ -131,15 +131,21 @@ export const PLANS: Plan[] = [
       "End-of-day market data",
       "1,000 requests/day",
       "Basic recommended positions",
+      "Market news headlines",
     ],
     features: [
       { text: "REST API access", included: true },
       { text: "End-of-day market data", included: true },
       { text: "1,000 requests/day", included: true },
       { text: "Basic recommended positions", included: true },
+      { text: "Market news headlines", included: true },
+      { text: "ETF directory & end-of-day data", included: true },
       { text: "Community support", included: true },
       { text: "WebSocket streaming", included: false },
       { text: "Real-time data", included: false },
+      { text: "IPO calendar", included: false },
+      { text: "Bonds & fixed income", included: false },
+      { text: "Managed funds", included: false },
       { text: "Webhooks", included: false },
     ],
   },
@@ -156,14 +162,24 @@ export const PLANS: Plan[] = [
       "Real-time market quotes",
       "10,000 requests/day",
       "Basic recommended positions",
+      "News, IPOs, ETFs, bonds & managed funds",
     ],
     features: [
       { text: "REST API access", included: true },
       { text: "Real-time market quotes", included: true },
       { text: "10,000 requests/day", included: true },
       { text: "Basic recommended positions", included: true },
+      { text: "News & market catalysts", included: true },
+      { text: "IPO calendar (recent & upcoming)", included: true },
+      { text: "ETF quotes, holdings & summary", included: true },
+      { text: "Bonds (basic)", included: true },
+      { text: "Managed funds directory", included: true },
       { text: "Email support", included: true },
       { text: "WebSocket streaming", included: false },
+      { text: "News sentiment & alerts", included: false },
+      { text: "Global IPO alerts", included: false },
+      { text: "Bond analytics", included: false },
+      { text: "Full fund scheme data", included: false },
       { text: "Advanced recommended positions", included: false },
       { text: "Webhooks", included: false },
     ],
@@ -178,12 +194,18 @@ export const PLANS: Plan[] = [
     requestsPerDay: 100000,
     highlights: [
       "Real-time data, recommended positions, webhooks, WebSocket streaming",
+      "News sentiment, global IPOs, bond & managed fund analytics",
     ],
     features: [
       { text: "REST API + WebSocket", included: true },
       { text: "Real-time market data", included: true },
       { text: "100,000 requests/day", included: true },
       { text: "Full recommended positions", included: true },
+      { text: "News sentiment & catalyst alerts", included: true },
+      { text: "Global IPO calendar & alerts", included: true },
+      { text: "ETF screening & alerts", included: true },
+      { text: "Bonds & fixed income analytics", included: true },
+      { text: "Full managed fund scheme data", included: true },
       { text: "Webhooks & event streaming", included: true },
       { text: "Priority email support", included: true },
       { text: "Advanced screening", included: true },
@@ -200,8 +222,10 @@ export const PLANS: Plan[] = [
     customPricing: true,
     highlights: [
       "Dedicated infrastructure, SLA, tailored data access",
+      "All datasets incl. news, IPOs, ETFs, bonds & managed funds",
     ],
     features: [
+      { text: "All datasets: news, IPOs, ETFs, bonds & managed funds", included: true },
       { text: "Dedicated infrastructure", included: true },
       { text: "Custom rate limits", included: true },
       { text: "Real-time global equities", included: true },
@@ -211,6 +235,76 @@ export const PLANS: Plan[] = [
       { text: "Custom SLA & contracts", included: true },
       { text: "On-premise deployment option", included: true },
     ],
+  },
+];
+
+// API dataset packaging. "partial" means a basic slice of the dataset is
+// included (e.g. end-of-day instead of real-time); "none" means the tier does
+// not include it.
+export type CoverageLevel = "full" | "partial" | "none";
+
+export interface CoverageCell {
+  level: CoverageLevel;
+  note: string;
+}
+
+export interface DataCoverageRow {
+  category: string;
+  description: string;
+  free: CoverageCell;
+  starter: CoverageCell;
+  pro: CoverageCell;
+  enterprise: CoverageCell;
+}
+
+export const API_DATA_COVERAGE: DataCoverageRow[] = [
+  {
+    category: "Market quotes & history",
+    description: "Equities, indices, movers and historical candles",
+    free: { level: "partial", note: "End-of-day" },
+    starter: { level: "full", note: "Real-time" },
+    pro: { level: "full", note: "Real-time + WebSocket" },
+    enterprise: { level: "full", note: "Global + custom" },
+  },
+  {
+    category: "News & market catalysts",
+    description: "Headlines, sentiment and catalyst signals",
+    free: { level: "partial", note: "Headlines" },
+    starter: { level: "full", note: "News + basic sentiment" },
+    pro: { level: "full", note: "Sentiment + alerts" },
+    enterprise: { level: "full", note: "Custom feeds" },
+  },
+  {
+    category: "IPOs",
+    description: "Recent, upcoming and global listings",
+    free: { level: "none", note: "Not included" },
+    starter: { level: "full", note: "Recent & upcoming" },
+    pro: { level: "full", note: "Global + alerts" },
+    enterprise: { level: "full", note: "Custom coverage" },
+  },
+  {
+    category: "ETFs",
+    description: "ETF quotes, holdings, summaries and screening",
+    free: { level: "partial", note: "Directory / EOD" },
+    starter: { level: "full", note: "Quotes, holdings, summary" },
+    pro: { level: "full", note: "Screening + alerts" },
+    enterprise: { level: "full", note: "Custom coverage" },
+  },
+  {
+    category: "Bonds",
+    description: "Government and corporate fixed income",
+    free: { level: "none", note: "Not included" },
+    starter: { level: "full", note: "Basic govt & corporate" },
+    pro: { level: "full", note: "Analytics + alerts" },
+    enterprise: { level: "full", note: "Full fixed income" },
+  },
+  {
+    category: "Managed funds",
+    description: "Fund directory and CMA scheme data",
+    free: { level: "none", note: "Not included" },
+    starter: { level: "full", note: "Fund directory" },
+    pro: { level: "full", note: "CMA scheme data" },
+    enterprise: { level: "full", note: "Custom coverage" },
   },
 ];
 

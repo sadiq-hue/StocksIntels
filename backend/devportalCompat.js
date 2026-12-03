@@ -6,7 +6,7 @@
 module.exports = function mountDevPortalCompat(app) {
   const { getStockQuote } = require('./marketService');
   const { getIncomeStatement, getBalanceSheet, getCashFlowStatement, getKeyMetrics } = require('./financialReportsService');
-  const { optionalTokenOrApiKey, authenticateTokenOrApiKey } = require('./auth');
+  const { optionalTokenOrApiKey, authenticateTokenOrApiKey, normalizeTier } = require('./auth');
   const specialFunds = require('./specialFundsService');
   const cmaFundReports = require('./cmaFundReports');
   const pool = require('./db').pool;
@@ -24,6 +24,27 @@ module.exports = function mountDevPortalCompat(app) {
   };
 
   const PORT = process.env.PORT || 3001;
+
+  // Managed funds are a paid dataset (Starter+). CMA scheme context is reserved
+  // for Pro and Enterprise.
+  const FUND_TIERS = new Set(['starter', 'pro', 'premium', 'enterprise']);
+  const SCHEME_TIERS = new Set(['pro', 'premium', 'enterprise']);
+  const requestTier = (req) => normalizeTier(
+    (req.apiKeyUser && req.apiKeyUser.subscription_tier) ||
+    (req.user && req.user.subscription_tier) ||
+    'free'
+  );
+  function requireFundsAccess(req, res, next) {
+    if (!FUND_TIERS.has(requestTier(req))) {
+      return res.status(403).json({
+        error: 'Managed funds data requires the Starter plan or higher.',
+        code: 'PLAN_UPGRADE_REQUIRED',
+        required_plan: 'starter',
+        upgrade_url: 'https://stocksintels.com/developers/pricing',
+      });
+    }
+    next();
+  }
 
   // GET /api/market/quote/:symbol  (docs + playground default)
   app.get('/api/market/quote/:symbol', optionalTokenOrApiKey, async (req, res) => {
@@ -141,8 +162,9 @@ module.exports = function mountDevPortalCompat(app) {
     res.json({ position: one, symbol: sym, source: 'ai-recommendations', updatedAt: new Date().toISOString() });
   });
 
-  // Managed funds (delegates to the special-funds service; API key or JWT)
-  app.get('/api/managed-funds', authenticateTokenOrApiKey, async (req, res) => {
+  // Managed funds (delegates to the special-funds service; API key or JWT).
+  // Starter gets the fund directory; Pro/Enterprise also get CMA scheme context.
+  app.get('/api/managed-funds', authenticateTokenOrApiKey, requireFundsAccess, async (req, res) => {
     try {
       const funds = await specialFunds.listFunds({
         search: req.query.search,
@@ -157,19 +179,23 @@ module.exports = function mountDevPortalCompat(app) {
         limit: req.query.limit,
       });
       let shaped = funds;
-      try { shaped = await cmaFundReports.attachSchemeContext(funds); } catch { /* optional context */ }
-      res.json({ success: true, count: shaped.length, funds: shaped });
+      if (SCHEME_TIERS.has(requestTier(req))) {
+        try { shaped = await cmaFundReports.attachSchemeContext(funds); } catch { /* optional context */ }
+      }
+      res.json({ success: true, tier: requestTier(req), count: shaped.length, funds: shaped });
     } catch (e) {
       res.status(500).json({ error: 'Failed to fetch managed funds' });
     }
   });
-  app.get('/api/managed-funds/:id', authenticateTokenOrApiKey, async (req, res) => {
+  app.get('/api/managed-funds/:id', authenticateTokenOrApiKey, requireFundsAccess, async (req, res) => {
     try {
       const fund = await specialFunds.getFund(req.params.id);
       if (!fund) return res.status(404).json({ error: 'Fund not found' });
       let schemeContext = null;
-      try { schemeContext = await cmaFundReports.getSchemeContextForFund(fund); } catch { /* optional */ }
-      res.json({ success: true, fund: { ...fund, schemeContext } });
+      if (SCHEME_TIERS.has(requestTier(req))) {
+        try { schemeContext = await cmaFundReports.getSchemeContextForFund(fund); } catch { /* optional */ }
+      }
+      res.json({ success: true, tier: requestTier(req), fund: { ...fund, schemeContext } });
     } catch (e) {
       res.status(500).json({ error: 'Failed to fetch fund' });
     }
