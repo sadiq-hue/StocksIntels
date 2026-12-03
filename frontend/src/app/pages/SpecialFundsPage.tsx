@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useAuth } from "../auth/AuthContext";
 import { Card } from "../components/ui/card";
 import { Badge } from "../components/ui/badge";
@@ -6,7 +6,7 @@ import { Button } from "../components/ui/button";
 import { Input } from "../components/ui/input";
 import {
   Landmark, Search, X, Loader2, Sparkles, Scale, TrendingUp, Lock,
-  FileText, Wallet, ShieldCheck, ChevronRight,
+  FileText, Wallet, ShieldCheck, ChevronRight, ChevronDown,
 } from "lucide-react";
 
 const API_URL = import.meta.env.VITE_API_URL || "/api";
@@ -41,6 +41,13 @@ interface Fund {
     pctChange: number; marketShare: number; source?: string | null;
     sourceUrl?: string | null; observationDate?: string | null;
   } | null;
+}
+interface AiFundOption {
+  id: string;
+  name: string;
+  manager: string;
+  country: string;
+  category: string;
 }
 interface Summary {
   totalFunds: number; categories: number; managers: number; currencies: number;
@@ -126,6 +133,13 @@ export function SpecialFundsPage() {
   const [compareErr, setCompareErr] = useState<string | null>(null);
 
   const [aiFundId, setAiFundId] = useState("");
+  const [aiMarket, setAiMarket] = useState(market);
+  const [aiFundQuery, setAiFundQuery] = useState("");
+  const [aiFundOptions, setAiFundOptions] = useState<AiFundOption[]>([]);
+  const [aiSelectedFund, setAiSelectedFund] = useState<AiFundOption | null>(null);
+  const [aiFundOpen, setAiFundOpen] = useState(false);
+  const [aiFundLoading, setAiFundLoading] = useState(false);
+  const aiFundBoxRef = useRef<HTMLDivElement>(null);
   const [aiQ, setAiQ] = useState("");
   const [aiAns, setAiAns] = useState<{
     answer: string;
@@ -253,6 +267,56 @@ export function SpecialFundsPage() {
       setAiErr(e?.message || "AI research failed");
     } finally { setAiLoading(false); }
   }, [apiFetch, aiFundId, aiQ]);
+
+  const selectAiFund = (f: AiFundOption) => {
+    setAiFundId(f.id);
+    setAiSelectedFund(f);
+    setAiFundQuery(f.name);
+    setAiFundOpen(false);
+    setAiAns(null);
+    setAiErr(null);
+  };
+
+  // Search the fund universe (Kenya / South Africa / Nigeria) for the AI
+  // picker. Users can type freely or pick from the list.
+  useEffect(() => {
+    if (!aiFundOpen) return;
+    let cancelled = false;
+    const timer = setTimeout(async () => {
+      setAiFundLoading(true);
+      try {
+        const params = new URLSearchParams({ sort: "name", limit: "50" });
+        if (aiMarket !== "all") params.set("country", aiMarket);
+        if (aiFundQuery.trim()) params.set("search", aiFundQuery.trim());
+        const res = await apiFetch(`/special-funds?${params.toString()}`);
+        const data = await res.json().catch(() => ({}));
+        if (!cancelled) setAiFundOptions(res.ok ? (data.funds || []) : []);
+      } catch {
+        if (!cancelled) setAiFundOptions([]);
+      } finally {
+        if (!cancelled) setAiFundLoading(false);
+      }
+    }, 250);
+    return () => { cancelled = true; clearTimeout(timer); };
+  }, [aiFundOpen, aiMarket, aiFundQuery, apiFetch]);
+
+  useEffect(() => {
+    if (!aiFundOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (aiFundBoxRef.current && !aiFundBoxRef.current.contains(e.target as Node)) setAiFundOpen(false);
+    };
+    document.addEventListener("mousedown", onDown);
+    return () => document.removeEventListener("mousedown", onDown);
+  }, [aiFundOpen]);
+
+  // Keep the AI market in step with the directory's market tabs.
+  useEffect(() => {
+    setAiMarket(market);
+    setAiFundId("");
+    setAiSelectedFund(null);
+    setAiFundQuery("");
+    setAiFundOpen(false);
+  }, [market]);
 
   const categories = facets?.categories || [];
   const managers = facets?.managers || [];
@@ -525,11 +589,77 @@ export function SpecialFundsPage() {
                   <span className="text-sm font-semibold text-foreground">Fund research assistant</span>
                   <Badge variant="outline" className="text-[10px] border-[#0D7490] text-[#0D7490]">NVIDIA-powered</Badge>
                 </div>
-                <div className="flex flex-col sm:flex-row gap-2">
-                  <select value={aiFundId} onChange={e => setAiFundId(e.target.value)} className="h-10 rounded-lg border bg-background px-3 text-sm sm:w-64">
-                    <option value="">Select a fund…</option>
-                    {funds.map(f => <option key={f.id} value={f.id}>{f.name}</option>)}
+                <div className="grid gap-2 sm:grid-cols-[170px_1fr]">
+                  <select
+                    value={aiMarket}
+                    onChange={e => {
+                      setAiMarket(e.target.value);
+                      setAiFundId("");
+                      setAiSelectedFund(null);
+                      setAiFundQuery("");
+                      setAiFundOpen(false);
+                    }}
+                    className="h-10 rounded-lg border bg-background px-3 text-sm"
+                    aria-label="Fund market"
+                  >
+                    <option value="Kenya">🇰🇪 Kenya</option>
+                    <option value="South Africa">🇿🇦 South Africa</option>
+                    <option value="Nigeria">🇳🇬 Nigeria</option>
+                    <option value="all">All markets</option>
                   </select>
+                  <div ref={aiFundBoxRef} className="relative min-w-0">
+                    <div className="relative">
+                      <Search className="absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
+                      <Input
+                        value={aiFundQuery}
+                        onChange={e => {
+                          setAiFundQuery(e.target.value);
+                          setAiFundId("");
+                          setAiSelectedFund(null);
+                          setAiFundOpen(true);
+                        }}
+                        onFocus={() => setAiFundOpen(true)}
+                        placeholder="Search a fund or manager, or pick from the list…"
+                        className="h-10 pl-9 pr-9"
+                        aria-label="Search funds"
+                      />
+                      <ChevronDown className="absolute right-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
+                    </div>
+                    {aiFundOpen && (
+                      <div className="absolute z-30 mt-1 max-h-72 w-full overflow-y-auto rounded-lg border bg-white p-1 shadow-lg">
+                        {aiFundLoading ? (
+                          <div className="flex items-center gap-2 p-3 text-xs text-muted-foreground">
+                            <Loader2 className="size-3.5 animate-spin" /> Searching funds…
+                          </div>
+                        ) : aiFundOptions.length === 0 ? (
+                          <div className="p-3 text-xs text-muted-foreground">
+                            No funds found. Try a manager name or a different market.
+                          </div>
+                        ) : (
+                          aiFundOptions.map(f => (
+                            <button
+                              key={f.id}
+                              type="button"
+                              onClick={() => selectAiFund(f)}
+                              className={`w-full rounded-md px-3 py-2 text-left transition-colors hover:bg-muted ${aiFundId === f.id ? "bg-muted" : ""}`}
+                            >
+                              <div className="truncate text-sm font-medium text-foreground">{f.name}</div>
+                              <div className="truncate text-[11px] text-muted-foreground">
+                                {f.manager} · {f.country || "Kenya"} · {f.category}
+                              </div>
+                            </button>
+                          ))
+                        )}
+                      </div>
+                    )}
+                  </div>
+                </div>
+                {aiSelectedFund && (
+                  <p className="text-[11px] text-muted-foreground">
+                    Selected: <span className="font-medium text-foreground">{aiSelectedFund.name}</span> · {aiSelectedFund.manager} · {aiSelectedFund.country} · {aiSelectedFund.category}
+                  </p>
+                )}
+                <div className="flex flex-col sm:flex-row gap-2">
                   <Input
                     value={aiQ}
                     onChange={e => setAiQ(e.target.value)}

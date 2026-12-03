@@ -7041,10 +7041,13 @@ app.post('/api/special-funds/:id/ai', authenticateToken, requireActiveSubscripti
 
     // Build the broader research context in parallel. News is best-effort with a
     // short timeout so a slow feed never blocks the research request.
+    const isKenyaFund = !fund.country || String(fund.country).toLowerCase() === 'kenya';
     const newsPromise = getAllNews(120).catch(() => []);
     const [schemeContext, industry, peerFunds, newsRaw] = await Promise.all([
-      cmaFundReports.getSchemeContextForFund(fund).catch(() => null),
-      cmaFundReports.getContext().catch(() => null),
+      // CMA scheme/industry data is Kenya-only. Do not attach it to South
+      // African or Nigerian funds.
+      isKenyaFund ? cmaFundReports.getSchemeContextForFund(fund).catch(() => null) : Promise.resolve(null),
+      isKenyaFund ? cmaFundReports.getContext().catch(() => null) : Promise.resolve(null),
       specialFunds.listFunds({ category: fund.category, country: fund.country || 'Kenya', limit: 12 }).catch(() => []),
       Promise.race([newsPromise, new Promise((r) => setTimeout(() => r([]), 4000))]),
     ]);
@@ -7107,8 +7110,9 @@ Use ONLY the CONTEXT JSON below. Do not use outside facts about the fund, and ne
 RULES:
 - If a figure is not in the context, say it is "not published in our records" and do not guess it.
 - Clearly distinguish fund-level figures from umbrella-scheme or industry-level figures.
+- CMA scheme and industry figures apply to Kenyan funds only. If this fund is from South Africa or Nigeria, do not use Kenyan industry figures for it.
 - Cite the source and as-of date when you quote a figure.
-- Never mention internal field names (for example riskLevel, yieldPct, managementFeePct) or the word "metadata". Say "our records" or "the published fund data" instead.
+- Never mention internal field names (for example riskLevel, yieldPct, managementFeePct), JSON, null values or the "missing-data list"; say "this is not published in our records" instead.
 - Never present past performance as a guarantee of future results and do not give personalised financial advice.
 - Use plain text only: no markdown symbols (no **, #, | or tables). Short paragraphs are fine.
 ${mode === 'report' ? `- Aim for a thorough note of roughly 600-800 words.
